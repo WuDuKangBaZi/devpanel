@@ -17,6 +17,8 @@ export const zhCN = {
     folder: "目录",
     open: "访问",
     start: "启动",
+    launch: "启动",
+    relaunch: "再次启动",
     stop: "停止",
     stoppingEllipsis: "停止中...",
     restart: "重启",
@@ -30,6 +32,7 @@ export const zhCN = {
     starting: "启动中",
     stopping: "停止中",
     stopped: "已停止",
+    launched: "已触发",
     idle: "待机",
     ofStatus: (status: ProjectStatus): string => {
       switch (status) {
@@ -41,6 +44,8 @@ export const zhCN = {
           return "停止中";
         case "stopped":
           return "已停止";
+        case "launched":
+          return "已触发";
       }
     },
   },
@@ -117,8 +122,10 @@ export const zhCN = {
     expandModes: "展开启动模式",
     collapseModes: "折叠启动模式",
     startItemAria: (name: string) => `启动 ${name}`,
+    relaunchItemAria: (name: string) => `再次启动 ${name}`,
     stopItemAria: (name: string) => `停止 ${name}`,
     restartItemAria: (name: string) => `重启 ${name}`,
+    launcherBadge: "启动器",
     openProjectDirAria: (name: string) => `打开 ${name} 目录`,
     openProjectDirTitle: (cwd: string) => `打开目录: ${cwd}`,
     startAllUnrunningTitle: "启动所有未运行命令",
@@ -157,7 +164,10 @@ export const zhCN = {
     noProjectTitle: "未选择项目",
     noProjectHint: "在左侧选择一个项目以查看实时交互式终端，或点击「新增」创建项目。",
     startCurrent: "启动当前",
+    launchCurrent: "触发当前",
+    relaunchCurrent: "再次触发",
     stopCurrent: "停止当前",
+    modeLauncherBadge: "独立启动器",
     restartTitle: (shortcut: string) => `重启 (${shortcut})`,
     startAllTitle: "并发启动该项目下所有未运行的命令",
     stopAllTitle: "停止该项目下所有运行中的命令",
@@ -193,6 +203,10 @@ export const zhCN = {
     footerStopping: "正在发送 Ctrl+C 优雅停止并清理进程树...",
     footerStarting: "正在初始化伪终端...",
     footerStopped: "进程未运行 · 点击「启动」运行命令",
+    footerLaunched: "启动器已完成触发 · 目标程序已独立运行，可随时再次启动",
+    footerLauncherRunning: "启动器脚本执行中 · 退出后不会回收其拉起的独立进程",
+    footerLauncherStopping: "正在停止启动器脚本（不会终止已脱离的目标程序）...",
+    footerLauncherStopped: "独立启动器待命 · 点击「启动」触发目标程序",
     memoryBadgeTitle: (rss: string, privateMem: string, procs: number) =>
       `内存占用: RSS ${rss} · 私有工作集 ${privateMem} (${procs} 个进程)\n点击打开内存监控`,
     memLabel: "内存",
@@ -269,6 +283,16 @@ export const zhCN = {
     modeNameAria: (n: number) => `模式 ${n} 名称`,
     modeCmdPlaceholder: "启动命令 * (如 npm run dev)",
     modeCmdAria: (n: number) => `模式 ${n} 启动命令`,
+    modeRunModeAria: (n: number) => `模式 ${n} 托管模式`,
+    modeLabel: "托管模式 (mode)",
+    modeServiceOption: "前台服务 (service)",
+    modeLauncherOption: "独立启动器 (launcher)",
+    modeServiceShort: "服务",
+    modeLauncherShort: "启动器",
+    modeServiceHint:
+      "绑定进程树与 Job Object，停止或退出时自动清理全部子进程（适合 Vite / API / 后端服务）",
+    modeLauncherHint:
+      "不绑定回收进程树，脚本退出 (exit 0) 后拉起的桌面 GUI 或外部客户端保持独立存活",
     modeCwdPlaceholder: "子目录 cwd (如 agent-host)",
     modeCwdAria: (n: number) => `模式 ${n} 子目录`,
     modeUrlPlaceholder: "URL (可选)",

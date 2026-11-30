@@ -14,6 +14,8 @@ import type {
   TerminalSize,
 } from "../types/project";
 import {
+  isActiveStatus,
+  isStartableStatus,
   makeSessionKey,
   resolveBindingTargets,
 } from "../utils/projectCommands";
@@ -249,8 +251,8 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
 
   const launchTargetsBatch = useCallback(
     async (targets: LaunchTargetItem[], selectFirst = true) => {
-      const stoppedTargets = targets.filter(
-        (t) => (statusesRef.current[t.sessionKey] ?? "stopped") === "stopped"
+      const stoppedTargets = targets.filter((t) =>
+        isStartableStatus(statusesRef.current[t.sessionKey] ?? "stopped")
       );
       if (stoppedTargets.length === 0) return 0;
 
@@ -330,8 +332,8 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
         return;
       }
 
-      const stoppedItems = targetItems.filter(
-        (t) => (statusesRef.current[t.sessionKey] ?? "stopped") === "stopped"
+      const stoppedItems = targetItems.filter((t) =>
+        isStartableStatus(statusesRef.current[t.sessionKey] ?? "stopped")
       );
       if (stoppedItems.length === 0) {
         pushToast(mRef.current.toasts.bindingAllRunning(binding.name), "info");
@@ -473,6 +475,9 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
         if (status === "running" || status === "starting") {
           manualStopKeysRef.current.delete(id);
           setExitCodes((prev) => ({ ...prev, [id]: null }));
+        } else if (status === "launched") {
+          manualStopKeysRef.current.delete(id);
+          setExitCodes((prev) => ({ ...prev, [id]: exitCode ?? 0 }));
         } else if (status === "stopped") {
           setExitCodes((prev) => ({ ...prev, [id]: exitCode ?? null }));
           const wasManual = manualStopKeysRef.current.delete(id);
@@ -613,8 +618,8 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
 
   const stopSessionKeysBatch = useCallback(
     async (sessionKeys: string[]) => {
-      const activeKeys = sessionKeys.filter(
-        (key) => (statusesRef.current[key] ?? "stopped") !== "stopped"
+      const activeKeys = sessionKeys.filter((key) =>
+        isActiveStatus(statusesRef.current[key] ?? "stopped")
       );
       if (activeKeys.length === 0) return;
 
@@ -641,7 +646,7 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
 
   const stopAllProjects = useCallback(async () => {
     const activeKeys = Object.entries(statusesRef.current)
-      .filter(([, s]) => s !== "stopped")
+      .filter(([, s]) => isActiveStatus(s))
       .map(([k]) => k);
     if (activeKeys.length === 0) return;
 
@@ -700,7 +705,7 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
         for (const [key, s] of Object.entries(prev)) {
           if (
             (key === projectId || key.startsWith(prefix)) &&
-            s !== "stopped"
+            isActiveStatus(s)
           ) {
             manualStopKeysRef.current.add(key);
             next[key] = "stopping";

@@ -35,6 +35,9 @@
 
 ### 1. 多项目与多命令编排
 - **单命令 & 多命令模式**：单个项目既可配置一条主命令，也可配置多个子命令模式（如 `API`、`Worker`、`Studio`、`Storybook`），每个子命令拥有独立 PTY 会话标签页。
+- **双进程托管模式（`service` / `launcher`）**：支持项目级与子命令级切换托管策略（向后兼容，旧配置默认为 `service`）：
+  - `service`（默认，前台长驻服务）：绑定进程树与 Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)，停止或退出时自动清理全部子进程树，避免 `vite` / `java` / `python` 等服务留存僵尸进程。
+  - `launcher`（独立启动器 / 脱离模式）：不绑定关闭即杀的 Job Object，启动脚本以 `exit 0` 退出或手动停止时不回收其拉起的子进程树；适用于 `npm start` 拉起桌面 GUI、外部客户端等「点火即走」命令，触发完成后显示为「已触发」状态并可随时再次启动。
 - **细粒度运行参数**：支持项目级与子命令级独立工作目录（`cwd`）、自定义 Shell（`pwsh` / `powershell` / `cmd` / `zsh` / `bash`）、环境变量（支持直接粘贴 `.env` 文本批量解析）以及随面板打开自动启动（`autoStart`）。
 - **克隆与拖拽排序**：支持一键克隆现有项目配置，侧边栏支持鼠标拖拽调整项目、分组与绑定方案顺序。
 
@@ -56,7 +59,7 @@
 ### 5. 原生桌面体验、内存监控与 Mini 模式
 - **实时内存监控面板 (`Ctrl + M`)**：跨平台采集系统内存、各托管服务完整进程树及高内存系统进程排行，提供 60 点实时 SVG 趋势曲线、排序筛选与一键跳转/重启/停止控制。
 - **Mini 悬浮模式与窗口置顶 (`Ctrl + Shift + M` / `Ctrl + Shift + T`)**：支持一键切换至紧凑可拖拽置顶小窗（聚焦运行中服务、绑定启停与实时内存），退出自动还原原窗口几何尺寸与置顶状态，PTY 会话零中断。
-- **进程树级优雅清理与 WebView2 加固**：停止服务或退出应用时先发送 `Ctrl+C` 等待优雅退出；超时未退出时在 Windows 下通过 **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `taskkill /F /T`**、在 macOS/Linux 下通过进程组 `SIGTERM` → `SIGKILL` 彻底清理子进程树，并在 Windows 下屏蔽 WebView2 浏览器默认右键与调试快捷键。
+- **进程树级优雅清理与 WebView2 加固**：`service` 模式下停止服务或退出应用时先发送 `Ctrl+C` 等待优雅退出，超时后在 Windows 下通过 **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `taskkill /F /T`**、在 macOS/Linux 下通过进程组 `SIGTERM` → `SIGKILL` 彻底清理子进程树（`launcher` 模式已触发的独立应用不受影响）；并在 Windows 下屏蔽 WebView2 浏览器默认右键与调试快捷键。
 - **托盘驻留与单实例保护**：支持关闭窗口最小化到系统托盘（托盘悬停实时显示运行中进程数），重复启动自动唤醒已有窗口。
 - **5 套明暗主题 + 完整中英文国际化**：内置午夜深蓝、黑曜碳黑、北欧极光、晴空浅白、暖纸护眼 5 套主题（支持跟随系统及「浅色界面下保持深色终端」），前后端（含托盘菜单、原生对话框、自动识别提示）完整支持 **简体中文 / English** 实时切换。
 
@@ -73,6 +76,7 @@
 ## 配置文件说明
 
 所有项目、分组与绑定方案均保存在用户主目录 `~/.dev-panel/projects.json`（Windows 下为 `C:\Users\<用户名>\.dev-panel\projects.json`）。
+项目与子命令均支持可选字段 `"mode": "service" | "launcher"`（省略时默认为 `"service"`，向后兼容旧配置）。
 DevPanel 内置文件热监听（`notify`），使用外部编辑器直接修改保存后界面将**自动热更新**；同时支持在「设置 → 通用与配置」中一键**导出备份 / 合并导入 / 覆盖导入**。
 
 ```json
@@ -91,6 +95,13 @@ DevPanel 内置文件热监听（`notify`），使用外部编辑器直接修改
       "env": {
         "NODE_ENV": "development"
       }
+    },
+    {
+      "id": "desktop-studio",
+      "name": "Desktop Studio",
+      "cwd": "D:/Code/studio",
+      "command": "npm start",
+      "mode": "launcher"
     },
     {
       "id": "platform-monorepo",

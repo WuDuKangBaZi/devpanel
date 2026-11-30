@@ -26,6 +26,20 @@ fn clean_env_map(env: BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    #[default]
+    Service,
+    Launcher,
+}
+
+impl RunMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Service)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectCommand {
@@ -42,6 +56,8 @@ pub struct ProjectCommand {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RunMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +79,8 @@ pub struct ProjectConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false", rename = "autoStart")]
     pub auto_start: bool,
+    #[serde(default, skip_serializing_if = "RunMode::is_default")]
+    pub mode: RunMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +94,7 @@ pub struct ResolvedCommand {
     pub shell: Option<String>,
     pub url: Option<String>,
     pub env: BTreeMap<String, String>,
+    pub mode: RunMode,
 }
 
 pub fn make_session_key(project_id: &str, command_id: Option<&str>) -> String {
@@ -135,6 +154,7 @@ impl ProjectConfig {
                 shell: self.shell.clone(),
                 url: self.url.clone(),
                 env: self.env.clone(),
+                mode: self.mode,
             });
         }
 
@@ -164,6 +184,7 @@ impl ProjectConfig {
             shell: cmd.shell.clone().or_else(|| self.shell.clone()),
             url: cmd.url.clone().or_else(|| self.url.clone()),
             env: merged_env,
+            mode: cmd.mode.unwrap_or(self.mode),
         })
     }
 }
@@ -260,6 +281,7 @@ pub fn default_projects() -> Vec<ProjectConfig> {
             commands: Vec::new(),
             env: BTreeMap::new(),
             auto_start: false,
+            mode: RunMode::Service,
         },
         ProjectConfig {
             id: "sample-web".to_string(),
@@ -272,6 +294,7 @@ pub fn default_projects() -> Vec<ProjectConfig> {
             commands: Vec::new(),
             env: BTreeMap::new(),
             auto_start: false,
+            mode: RunMode::Service,
         },
     ]
 }
@@ -1174,6 +1197,7 @@ mod tests {
                 ("PORT".to_string(), "5173".to_string()),
             ]),
             auto_start: false,
+            mode: RunMode::Service,
         };
         let res = single.resolve_command(None).unwrap();
         assert_eq!(res.session_key, "web");
@@ -1194,6 +1218,7 @@ mod tests {
                 ("PORT".to_string(), "3000".to_string()),
             ]),
             auto_start: false,
+            mode: RunMode::Service,
             commands: vec![
                 ProjectCommand {
                     id: "api".to_string(),
@@ -1204,6 +1229,7 @@ mod tests {
                     url: None,
                     env: BTreeMap::from([("PORT".to_string(), "8080".to_string())]),
                     auto_start: true,
+                    mode: None,
                 },
             ],
         };
@@ -1336,5 +1362,60 @@ mod tests {
         assert!(parsed.bindings[0].sequential);
         assert_eq!(parsed.bindings[0].delay_ms, Some(1500));
         assert!(parsed.bindings[0].auto_start);
+    }
+
+    #[test]
+    fn defaults_run_mode_to_service_and_supports_launcher_overrides() {
+        let legacy_json = r#"{
+            "projects": [
+                {
+                    "id": "legacy",
+                    "name": "Legacy Service",
+                    "cwd": "D:/legacy",
+                    "command": "npm run dev"
+                }
+            ]
+        }"#;
+        let legacy = parse_config_json(legacy_json).expect("should parse legacy project");
+        assert_eq!(legacy.projects[0].mode, RunMode::Service);
+        let serialized_legacy = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(!serialized_legacy.contains("\"mode\""));
+
+        let launcher_json = r#"{
+            "projects": [
+                {
+                    "id": "studio",
+                    "name": "Studio Launcher",
+                    "cwd": "D:/studio",
+                    "command": "npm start",
+                    "mode": "launcher"
+                },
+                {
+                    "id": "suite",
+                    "name": "Suite",
+                    "cwd": "D:/suite",
+                    "mode": "service",
+                    "commands": [
+                        { "id": "dev", "name": "Dev", "command": "npm run dev" },
+                        { "id": "gui", "name": "Launch GUI", "command": "npm start", "mode": "launcher" }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_config_json(launcher_json).expect("should parse launcher modes");
+        assert_eq!(parsed.projects[0].mode, RunMode::Launcher);
+        assert_eq!(
+            parsed.projects[0].resolve_command(None).unwrap().mode,
+            RunMode::Launcher
+        );
+        assert_eq!(parsed.projects[1].mode, RunMode::Service);
+        assert_eq!(
+            parsed.projects[1].resolve_command(Some("dev")).unwrap().mode,
+            RunMode::Service
+        );
+        assert_eq!(
+            parsed.projects[1].resolve_command(Some("gui")).unwrap().mode,
+            RunMode::Launcher
+        );
     }
 }

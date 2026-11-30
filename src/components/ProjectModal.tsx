@@ -19,6 +19,7 @@ import type {
   DetectedProject,
   ProjectCommand,
   ProjectConfig,
+  RunMode,
 } from "../types/project";
 import {
   getDefaultShellForPlatform,
@@ -47,6 +48,7 @@ interface CommandDraft {
   shell: string;
   envRows: EnvRow[];
   autoStart: boolean;
+  mode: RunMode;
   showAdvanced: boolean;
 }
 
@@ -286,6 +288,7 @@ export function ProjectModal({
   const [commands, setCommands] = useState<CommandDraft[]>([]);
   const [envRows, setEnvRows] = useState<EnvRow[]>([]);
   const [autoStart, setAutoStart] = useState(false);
+  const [mode, setMode] = useState<RunMode>("service");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -359,6 +362,7 @@ export function ProjectModal({
             shell: cmd.shell ?? "",
             envRows: cmdEnvRows,
             autoStart: Boolean(cmd.autoStart),
+            mode: cmd.mode ?? source.mode ?? "service",
             showAdvanced: cmdEnvRows.length > 0 || Boolean(cmd.autoStart),
           };
         })
@@ -366,6 +370,7 @@ export function ProjectModal({
       const rootEnvRows = recordToEnvRows(source.env);
       setEnvRows(rootEnvRows);
       setAutoStart(isClone ? false : Boolean(source.autoStart));
+      setMode(source.mode ?? "service");
       setShowAdvanced(rootEnvRows.length > 0 || Boolean(!isClone && source.autoStart));
       setHasChosenDir(true);
     } else {
@@ -381,6 +386,7 @@ export function ProjectModal({
       setCommands([]);
       setEnvRows([]);
       setAutoStart(false);
+      setMode("service");
       setShowAdvanced(false);
       setHasChosenDir(false);
     }
@@ -409,6 +415,7 @@ export function ProjectModal({
     }
 
     setCommand(result.command);
+    setMode("service");
     if (result.commands.length >= 2) {
       setCommands(
         result.commands.map((opt) => ({
@@ -421,6 +428,7 @@ export function ProjectModal({
           shell: "",
           envRows: [],
           autoStart: false,
+          mode: "service",
           showAdvanced: false,
         }))
       );
@@ -494,6 +502,7 @@ export function ProjectModal({
         shell: "",
         envRows: [],
         autoStart: false,
+        mode,
         showAdvanced: false,
       },
       {
@@ -506,6 +515,7 @@ export function ProjectModal({
         shell: "",
         envRows: [],
         autoStart: false,
+        mode: "service",
         showAdvanced: false,
       },
     ]);
@@ -524,6 +534,7 @@ export function ProjectModal({
         shell: "",
         envRows: [],
         autoStart: false,
+        mode: "service",
         showAdvanced: false,
       },
     ]);
@@ -554,6 +565,7 @@ export function ProjectModal({
       const next = prev.filter((_, i) => i !== idx);
       if (next.length === 0 && prev[idx]) {
         setCommand(prev[idx].command);
+        setMode(prev[idx].mode);
       }
       return next;
     });
@@ -613,6 +625,7 @@ export function ProjectModal({
           shell: draft.shell.trim() || undefined,
           env: envRowsToRecord(draft.envRows),
           autoStart: draft.autoStart || undefined,
+          mode: draft.mode === "launcher" ? "launcher" : undefined,
         });
       }
       finalCommands = built;
@@ -638,6 +651,7 @@ export function ProjectModal({
           commands: finalCommands,
           env: envRowsToRecord(envRows),
           autoStart: autoStart || undefined,
+          mode: !isMulti && mode === "launcher" ? "launcher" : undefined,
         },
         editingProject?.id
       );
@@ -983,6 +997,49 @@ export function ProjectModal({
                   })}
                 </div>
               )}
+
+              <div className="mt-2.5 rounded-lg border border-[var(--dp-border)] bg-[var(--dp-surface)]/50 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[var(--dp-fg-secondary)]">
+                    {m.projectModal.modeLabel}
+                  </span>
+                  <div
+                    role="group"
+                    aria-label={m.projectModal.modeLabel}
+                    className="grid grid-cols-2 gap-1 rounded-md border border-[var(--dp-border)] bg-[var(--dp-bg)] p-0.5 select-none"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={mode === "service"}
+                      onClick={() => setMode("service")}
+                      className={`cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        mode === "service"
+                          ? "border border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]"
+                          : "text-[var(--dp-fg-muted)] hover:text-[var(--dp-fg)]"
+                      } ${FOCUS_RING}`}
+                    >
+                      {m.projectModal.modeServiceOption}
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={mode === "launcher"}
+                      onClick={() => setMode("launcher")}
+                      className={`cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        mode === "launcher"
+                          ? "border border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
+                          : "text-[var(--dp-fg-muted)] hover:text-[var(--dp-fg)]"
+                      } ${FOCUS_RING}`}
+                    >
+                      {m.projectModal.modeLauncherOption}
+                    </button>
+                  </div>
+                </div>
+                <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--dp-fg-muted)]">
+                  {mode === "launcher"
+                    ? m.projectModal.modeLauncherHint
+                    : m.projectModal.modeServiceHint}
+                </p>
+              </div>
             </div>
           ) : (
             <div className="space-y-2 rounded-lg border border-[var(--dp-border)] bg-[var(--dp-bg)]/60 p-3">
@@ -1000,6 +1057,7 @@ export function ProjectModal({
                       type="button"
                       onClick={() => {
                         setCommand(commands[0].command);
+                        setMode(commands[0].mode);
                         setCommands([]);
                       }}
                       className={`cursor-pointer rounded border border-[var(--dp-border)] px-2 py-0.5 text-[11px] text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] ${FOCUS_RING}`}
@@ -1029,6 +1087,49 @@ export function ProjectModal({
                         {m.projectModal.modeItemHeader(idx + 1)}
                       </span>
                       <div className="flex items-center gap-1">
+                        <div
+                          role="group"
+                          aria-label={m.projectModal.modeRunModeAria(idx + 1)}
+                          title={
+                            draft.mode === "launcher"
+                              ? m.projectModal.modeLauncherHint
+                              : m.projectModal.modeServiceHint
+                          }
+                          className="mr-1 grid grid-cols-2 gap-0.5 rounded border border-[var(--dp-border)] bg-[var(--dp-bg)] p-0.5 select-none"
+                        >
+                          <button
+                            type="button"
+                            aria-pressed={draft.mode === "service"}
+                            onClick={() =>
+                              handleUpdateCommandRow(draft._uid, {
+                                mode: "service",
+                              })
+                            }
+                            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                              draft.mode === "service"
+                                ? "bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]"
+                                : "text-[var(--dp-fg-muted)] hover:text-[var(--dp-fg)]"
+                            } ${FOCUS_RING}`}
+                          >
+                            {m.projectModal.modeServiceShort}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={draft.mode === "launcher"}
+                            onClick={() =>
+                              handleUpdateCommandRow(draft._uid, {
+                                mode: "launcher",
+                              })
+                            }
+                            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                              draft.mode === "launcher"
+                                ? "bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
+                                : "text-[var(--dp-fg-muted)] hover:text-[var(--dp-fg)]"
+                            } ${FOCUS_RING}`}
+                          >
+                            {m.projectModal.modeLauncherShort}
+                          </button>
+                        </div>
                         <button
                           type="button"
                           onClick={() =>
@@ -1205,6 +1306,7 @@ export function ProjectModal({
                               shell: "",
                               envRows: [],
                               autoStart: false,
+                              mode: "service",
                               showAdvanced: false,
                             },
                           ])

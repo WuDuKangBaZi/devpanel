@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { LaunchBinding, ProjectConfig } from "../types/project.ts";
 import {
+  getBindingAggregateStatus,
   getProjectAggregateStatus,
+  isActiveStatus,
+  isStartableStatus,
   makeSessionKey,
   makeUniqueId,
   resolveBindingTargets,
   resolveCommandCwd,
   resolveProjectOpenUrl,
+  resolveRunMode,
   resolveSessionOpenUrl,
   slugifyId,
 } from "./projectCommands.ts";
@@ -51,6 +55,71 @@ describe("projectCommands helpers", () => {
       getProjectAggregateStatus(project, {
         "mono::web": "running",
         "mono::api": "stopping",
+      }),
+      "running"
+    );
+    assert.equal(
+      getProjectAggregateStatus(project, {
+        "mono::web": "launched",
+        "mono::api": "stopped",
+      }),
+      "launched"
+    );
+    assert.equal(
+      getProjectAggregateStatus(project, {
+        "mono::web": "launched",
+        "mono::api": "starting",
+      }),
+      "starting"
+    );
+  });
+
+  it("handles status helpers, run mode resolution, and binding launched aggregation", () => {
+    assert.equal(isActiveStatus("running"), true);
+    assert.equal(isActiveStatus("starting"), true);
+    assert.equal(isActiveStatus("stopping"), true);
+    assert.equal(isActiveStatus("launched"), false);
+    assert.equal(isActiveStatus("stopped"), false);
+
+    assert.equal(isStartableStatus("stopped"), true);
+    assert.equal(isStartableStatus("launched"), true);
+    assert.equal(isStartableStatus("running"), false);
+    assert.equal(isStartableStatus("starting"), false);
+    assert.equal(isStartableStatus("stopping"), false);
+
+    const proj: ProjectConfig = {
+      id: "suite",
+      name: "Suite",
+      cwd: "/suite",
+      command: "npm start",
+      mode: "service",
+      commands: [
+        { id: "dev", name: "Dev", command: "npm run dev" },
+        { id: "gui", name: "GUI", command: "npm start", mode: "launcher" },
+      ],
+    };
+    assert.equal(resolveRunMode(proj), "service");
+    assert.equal(resolveRunMode(proj, proj.commands![0]), "service");
+    assert.equal(resolveRunMode(proj, proj.commands![1]), "launcher");
+
+    const binding: LaunchBinding = {
+      id: "b1",
+      name: "B1",
+      targets: [
+        { projectId: "suite", commandId: "dev" },
+        { projectId: "suite", commandId: "gui" },
+      ],
+    };
+    assert.equal(
+      getBindingAggregateStatus(binding, [proj], {
+        "suite::gui": "launched",
+      }),
+      "launched"
+    );
+    assert.equal(
+      getBindingAggregateStatus(binding, [proj], {
+        "suite::dev": "running",
+        "suite::gui": "launched",
       }),
       "running"
     );

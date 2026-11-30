@@ -1,4 +1,4 @@
-use crate::config::ResolvedCommand;
+use crate::config::{ResolvedCommand, RunMode};
 use crate::i18n;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -25,6 +25,7 @@ pub enum ProjectStatus {
     Starting,
     Running,
     Stopping,
+    Launched,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,6 +192,7 @@ pub struct ActiveSessionProcessInfo {
 
 struct PtySession {
     session_id: u64,
+    mode: RunMode,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pid: Option<u32>,
@@ -203,6 +205,64 @@ struct PtySession {
 enum SessionEntry {
     Starting { session_id: u64 },
     Active(PtySession),
+    Launched,
+}
+
+struct SpawnedPty {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<Arc<win_job::WindowsJob>>,
+}
+
+fn spawn_managed_pty(
+    resolved: &ResolvedCommand,
+    default_shell: Option<&str>,
+    size: PtySize,
+) -> Result<SpawnedPty, String> {
+    let pty_system = native_pty_system();
+    let pair = pty_system.openpty(size).map_err(|e| {
+        if i18n::is_en() {
+            format!("Failed to open PTY: {}", e)
+        } else {
+            format!("创建伪终端失败: {}", e)
+        }
+    })?;
+
+    let cmd = build_shell_command(resolved, default_shell);
+    let child = pair.slave.spawn_command(cmd).map_err(|e| {
+        if i18n::is_en() {
+            format!("Failed to spawn process: {}", e)
+        } else {
+            format!("启动进程失败: {}", e)
+        }
+    })?;
+    drop(pair.slave);
+
+    let pid = child.process_id();
+
+    // Only bind a kill-on-close Job Object in service mode; launcher mode must let detached children survive shell exit.
+    #[cfg(windows)]
+    let job = if resolved.mode == RunMode::Service {
+        pid.and_then(|p| {
+            let j = win_job::WindowsJob::new()?;
+            if !j.assign_pid(p) {
+                eprintln!("[DevPanel] warning: failed to assign PID {} to Job Object", p);
+            }
+            Some(Arc::new(j))
+        })
+    } else {
+        None
+    };
+
+    Ok(SpawnedPty {
+        master: pair.master,
+        child,
+        pid,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 struct SessionHistory {
@@ -248,6 +308,7 @@ impl PtyManager {
                 let status = match entry {
                     SessionEntry::Starting { .. } => ProjectStatus::Starting,
                     SessionEntry::Active(s) => s.status,
+                    SessionEntry::Launched => ProjectStatus::Launched,
                 };
                 (id.clone(), status)
             })
@@ -363,6 +424,9 @@ impl PtyManager {
     pub fn remove_project_history(&self, project_id: &str) {
         let prefix = format!("{}::", project_id);
         let matches = |key: &String| key == project_id || key.starts_with(&prefix);
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.retain(|k, entry| !matches(k) || !matches!(entry, SessionEntry::Launched));
+        }
         if let Ok(mut guard) = self.history.lock() {
             guard.retain(|k, _| !matches(k));
         }
@@ -402,6 +466,7 @@ impl PtyManager {
                 let busy = match existing {
                     SessionEntry::Starting { .. } => true,
                     SessionEntry::Active(s) => s.status != ProjectStatus::Stopped,
+                    SessionEntry::Launched => false,
                 };
                 if busy {
                     return Err(if i18n::is_en() {
@@ -431,51 +496,28 @@ impl PtyManager {
 
         emit_status(app, session_key, ProjectStatus::Starting, None);
 
-        let pty_system = native_pty_system();
         let size = PtySize {
             rows: rows.max(2),
             cols: cols.max(2),
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = match pty_system.openpty(size) {
-            Ok(pair) => pair,
-            Err(e) => {
+        let spawned = match spawn_managed_pty(resolved, default_shell, size) {
+            Ok(s) => s,
+            Err(err) => {
                 self.cleanup_starting(app, session_key, session_id);
-                return Err(if i18n::is_en() {
-                    format!("Failed to open PTY: {}", e)
-                } else {
-                    format!("创建伪终端失败: {}", e)
-                });
+                return Err(err);
             }
         };
+        let SpawnedPty {
+            master,
+            mut child,
+            pid,
+            #[cfg(windows)]
+            job,
+        } = spawned;
 
-        let cmd = build_shell_command(resolved, default_shell);
-        let mut child = match pair.slave.spawn_command(cmd) {
-            Ok(child) => child,
-            Err(e) => {
-                self.cleanup_starting(app, session_key, session_id);
-                return Err(if i18n::is_en() {
-                    format!("Failed to spawn process: {}", e)
-                } else {
-                    format!("启动进程失败: {}", e)
-                });
-            }
-        };
-        drop(pair.slave);
-
-        let pid = child.process_id();
-
-        #[cfg(windows)]
-        let job = pid.and_then(|p| {
-            let j = win_job::WindowsJob::new()?;
-            if !j.assign_pid(p) {
-                eprintln!("[DevPanel] warning: failed to assign PID {} to Job Object", p);
-            }
-            Some(Arc::new(j))
-        });
-
-        let reader = match pair.master.try_clone_reader() {
+        let reader = match master.try_clone_reader() {
             Ok(r) => r,
             Err(e) => {
                 self.cleanup_starting(app, session_key, session_id);
@@ -486,7 +528,7 @@ impl PtyManager {
                 });
             }
         };
-        let writer = match pair.master.take_writer() {
+        let writer = match master.take_writer() {
             Ok(w) => w,
             Err(e) => {
                 self.cleanup_starting(app, session_key, session_id);
@@ -516,10 +558,16 @@ impl PtyManager {
         };
 
         if has_prior_history {
-            let mut banner = i18n::tr(
-                "\r\n\x1b[2m─── [DevPanel] 启动进程 ───\x1b[0m\r\n",
-                "\r\n\x1b[2m─── [DevPanel] Starting process ───\x1b[0m\r\n",
-            )
+            let mut banner = match resolved.mode {
+                RunMode::Service => i18n::tr(
+                    "\r\n\x1b[2m─── [DevPanel] 启动进程 ───\x1b[0m\r\n",
+                    "\r\n\x1b[2m─── [DevPanel] Starting process ───\x1b[0m\r\n",
+                ),
+                RunMode::Launcher => i18n::tr(
+                    "\r\n\x1b[2m─── [DevPanel] 触发启动器 ───\x1b[0m\r\n",
+                    "\r\n\x1b[2m─── [DevPanel] Launching command ───\x1b[0m\r\n",
+                ),
+            }
             .as_bytes()
             .to_vec();
             flush_output_batch(
@@ -541,7 +589,8 @@ impl PtyManager {
                 session_key.clone(),
                 SessionEntry::Active(PtySession {
                     session_id,
-                    master: Arc::new(Mutex::new(pair.master)),
+                    mode: resolved.mode,
+                    master: Arc::new(Mutex::new(master)),
                     writer: Arc::new(Mutex::new(writer)),
                     pid,
                     status: ProjectStatus::Running,
@@ -618,6 +667,7 @@ impl PtyManager {
         // Process waiter thread
         let app_wait = app.clone();
         let id_wait = session_key.clone();
+        let run_mode = resolved.mode;
         let sessions_wait = Arc::clone(&self.sessions);
         let history_wait = Arc::clone(&self.history);
         let subscribed_wait = Arc::clone(&self.subscribed_sessions);
@@ -636,37 +686,56 @@ impl PtyManager {
                 }
             }
 
-            let removed = if let Ok(mut guard) = sessions_wait.lock() {
+            let is_launcher_success = run_mode == RunMode::Launcher && exit_code == Some(0);
+            let (updated, removed_entry) = if let Ok(mut guard) = sessions_wait.lock() {
                 let matches = matches!(
                     guard.get(&id_wait),
                     Some(SessionEntry::Active(s)) if s.session_id == session_id
                 );
                 if matches {
-                    guard.remove(&id_wait);
-                    true
+                    let old = if is_launcher_success {
+                        guard.insert(id_wait.clone(), SessionEntry::Launched)
+                    } else {
+                        guard.remove(&id_wait)
+                    };
+                    (true, old)
                 } else {
-                    false
+                    (false, None)
                 }
             } else {
-                false
+                (false, None)
             };
+            // Drop PTY/Job handles outside the session map lock.
+            drop(removed_entry);
 
-            if removed {
-                let exit_msg = match (i18n::is_en(), exit_code) {
-                    (true, Some(code)) => format!(
-                        "\r\n\x1b[2m─── [DevPanel] Process exited (exit {}) ───\x1b[0m\r\n",
-                        code
-                    ),
-                    (true, None) => {
-                        "\r\n\x1b[2m─── [DevPanel] Process exited ───\x1b[0m\r\n".to_string()
-                    }
-                    (false, Some(code)) => format!(
-                        "\r\n\x1b[2m─── [DevPanel] 进程已退出 (exit {}) ───\x1b[0m\r\n",
-                        code
-                    ),
-                    (false, None) => {
-                        "\r\n\x1b[2m─── [DevPanel] 进程已退出 ───\x1b[0m\r\n".to_string()
-                    }
+            if updated {
+                let (exit_msg, next_status) = if is_launcher_success {
+                    let msg = if i18n::is_en() {
+                        "\r\n\x1b[2m─── [DevPanel] Launch triggered (exit 0, target running detached) ───\x1b[0m\r\n"
+                            .to_string()
+                    } else {
+                        "\r\n\x1b[2m─── [DevPanel] 已完成触发 (exit 0，目标进程已独立运行) ───\x1b[0m\r\n"
+                            .to_string()
+                    };
+                    (msg, ProjectStatus::Launched)
+                } else {
+                    let msg = match (i18n::is_en(), exit_code) {
+                        (true, Some(code)) => format!(
+                            "\r\n\x1b[2m─── [DevPanel] Process exited (exit {}) ───\x1b[0m\r\n",
+                            code
+                        ),
+                        (true, None) => {
+                            "\r\n\x1b[2m─── [DevPanel] Process exited ───\x1b[0m\r\n".to_string()
+                        }
+                        (false, Some(code)) => format!(
+                            "\r\n\x1b[2m─── [DevPanel] 进程已退出 (exit {}) ───\x1b[0m\r\n",
+                            code
+                        ),
+                        (false, None) => {
+                            "\r\n\x1b[2m─── [DevPanel] 进程已退出 ───\x1b[0m\r\n".to_string()
+                        }
+                    };
+                    (msg, ProjectStatus::Stopped)
                 };
                 let mut bytes = exit_msg.into_bytes();
                 flush_output_batch(
@@ -677,7 +746,7 @@ impl PtyManager {
                     &urls_wait,
                     &mut bytes,
                 );
-                emit_status(&app_wait, &id_wait, ProjectStatus::Stopped, exit_code);
+                emit_status(&app_wait, &id_wait, next_status, exit_code);
             }
         });
 
@@ -694,7 +763,14 @@ impl PtyManager {
                 .get(id)
                 .ok_or_else(|| i18n::tr("终端未运行", "Terminal is not running").to_string())?;
             let SessionEntry::Active(session) = entry else {
-                return Err(i18n::tr("终端正在初始化", "Terminal is initializing").to_string());
+                return Err(match entry {
+                    SessionEntry::Starting { .. } => {
+                        i18n::tr("终端正在初始化", "Terminal is initializing").to_string()
+                    }
+                    SessionEntry::Launched | SessionEntry::Active(_) => {
+                        i18n::tr("终端未运行", "Terminal is not running").to_string()
+                    }
+                });
             };
             Arc::clone(&session.writer)
         };
@@ -760,17 +836,27 @@ impl PtyManager {
                 emit_status(app, id, ProjectStatus::Stopped, None);
                 return Ok(());
             };
-            let SessionEntry::Active(session) = entry else {
-                return Err(i18n::tr(
-                    "终端正在初始化，请稍后再试",
-                    "Terminal is still initializing, please try again shortly",
-                )
-                .to_string());
+            let session = match entry {
+                SessionEntry::Launched => {
+                    guard.remove(id);
+                    drop(guard);
+                    emit_status(app, id, ProjectStatus::Stopped, None);
+                    return Ok(());
+                }
+                SessionEntry::Starting { .. } => {
+                    return Err(i18n::tr(
+                        "终端正在初始化，请稍后再试",
+                        "Terminal is still initializing, please try again shortly",
+                    )
+                    .to_string());
+                }
+                SessionEntry::Active(session) => session,
             };
             session.status = ProjectStatus::Stopping;
             SessionStopHandle {
                 id: id.to_string(),
                 session_id: session.session_id,
+                mode: session.mode,
                 writer: Arc::clone(&session.writer),
                 pid: session.pid,
                 exited: Arc::clone(&session.exited),
@@ -798,20 +884,21 @@ impl PtyManager {
             force_kill_process_tree(&snapshot);
         }
 
-        let removed = if let Ok(mut guard) = self.sessions.lock() {
+        let removed_entry = if let Ok(mut guard) = self.sessions.lock() {
             let matches = matches!(
                 guard.get(id),
                 Some(SessionEntry::Active(s)) if s.session_id == snapshot.session_id
             );
             if matches {
-                guard.remove(id);
-                true
+                guard.remove(id)
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
+        let removed = removed_entry.is_some();
+        drop(removed_entry);
 
         if removed {
             let mut bytes = i18n::tr(
@@ -870,6 +957,7 @@ impl PtyManager {
                     Some(SessionStopHandle {
                         id: id.clone(),
                         session_id: session.session_id,
+                        mode: session.mode,
                         writer: Arc::clone(&session.writer),
                         pid: session.pid,
                         exited: Arc::clone(&session.exited),
@@ -908,6 +996,7 @@ impl PtyManager {
         }
 
         let mut stopped_ids = Vec::new();
+        let mut removed_entries = Vec::new();
         if let Ok(mut guard) = self.sessions.lock() {
             for snap in &snapshots {
                 let matches = matches!(
@@ -915,11 +1004,14 @@ impl PtyManager {
                     Some(SessionEntry::Active(s)) if s.session_id == snap.session_id
                 );
                 if matches {
-                    guard.remove(&snap.id);
+                    if let Some(entry) = guard.remove(&snap.id) {
+                        removed_entries.push(entry);
+                    }
                     stopped_ids.push(snap.id.clone());
                 }
             }
         }
+        drop(removed_entries);
 
         for id in stopped_ids {
             let mut bytes = i18n::tr(
@@ -944,6 +1036,7 @@ impl PtyManager {
 struct SessionStopHandle {
     id: String,
     session_id: u64,
+    mode: RunMode,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pid: Option<u32>,
     exited: Arc<(Mutex<bool>, Condvar)>,
@@ -1245,28 +1338,52 @@ fn force_kill_process_tree(snap: &SessionStopHandle) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        if let Some(pid) = snap.pid {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        if let Some(job) = &snap.job {
-            job.terminate();
+        match snap.mode {
+            RunMode::Service => {
+                if let Some(pid) = snap.pid {
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+                if let Some(job) = &snap.job {
+                    job.terminate();
+                }
+            }
+            RunMode::Launcher => {
+                if let Some(pid) = snap.pid {
+                    let _ = Command::new("taskkill")
+                        .args(["/F", "/PID", &pid.to_string()])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+            }
         }
     }
 
     #[cfg(not(windows))]
     {
         if let Some(pid) = snap.pid {
-            let pgid_arg = format!("-{}", pid);
-            let _ = Command::new("kill").args(["-TERM", &pgid_arg]).output();
-            let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
-            if wait_for_exit(&snap.exited, Duration::from_millis(400)) {
-                return;
+            let pid_str = pid.to_string();
+            match snap.mode {
+                RunMode::Service => {
+                    let pgid_arg = format!("-{}", pid);
+                    let _ = Command::new("kill").args(["-TERM", &pgid_arg]).output();
+                    let _ = Command::new("kill").args(["-TERM", &pid_str]).output();
+                    if wait_for_exit(&snap.exited, Duration::from_millis(400)) {
+                        return;
+                    }
+                    let _ = Command::new("kill").args(["-9", &pgid_arg]).output();
+                    let _ = Command::new("kill").args(["-9", &pid_str]).output();
+                }
+                RunMode::Launcher => {
+                    let _ = Command::new("kill").args(["-TERM", &pid_str]).output();
+                    if wait_for_exit(&snap.exited, Duration::from_millis(400)) {
+                        return;
+                    }
+                    let _ = Command::new("kill").args(["-9", &pid_str]).output();
+                }
             }
-            let _ = Command::new("kill").args(["-9", &pgid_arg]).output();
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
         }
     }
 }
@@ -1300,5 +1417,411 @@ mod tests {
             Some("https://[::1]:8443".to_string())
         );
         assert_eq!(extract_local_url(b"https://example.com:443"), None);
+    }
+
+    #[cfg(windows)]
+    mod windows_process_mode_tests {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_TERMINATE,
+        };
+
+        const STILL_ACTIVE_CODE: u32 = 259;
+
+        struct PidCleanupGuard(Vec<u32>);
+
+        impl PidCleanupGuard {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+
+            fn track(&mut self, pid: u32) {
+                if pid > 0 && !self.0.contains(&pid) {
+                    self.0.push(pid);
+                }
+            }
+        }
+
+        impl Drop for PidCleanupGuard {
+            fn drop(&mut self) {
+                for &pid in &self.0 {
+                    terminate_pid(pid);
+                }
+            }
+        }
+
+        fn is_process_alive(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code);
+                CloseHandle(handle);
+                ok != 0 && exit_code == STILL_ACTIVE_CODE
+            }
+        }
+
+        fn terminate_pid(pid: u32) {
+            if pid == 0 {
+                return;
+            }
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    let _ = TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+
+        fn list_process_pids_by_name(target_exe: &str) -> HashSet<u32> {
+            let mut pids = HashSet::new();
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap == INVALID_HANDLE_VALUE {
+                    return pids;
+                }
+                let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                if Process32FirstW(snap, &mut entry) != 0 {
+                    loop {
+                        let len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                        if name.eq_ignore_ascii_case(target_exe) {
+                            pids.insert(entry.th32ProcessID);
+                        }
+                        if Process32NextW(snap, &mut entry) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+            pids
+        }
+
+        fn make_resolved(mode: RunMode, command: &str) -> ResolvedCommand {
+            let cwd = std::env::temp_dir().to_string_lossy().to_string();
+            ResolvedCommand {
+                session_key: "test-session".to_string(),
+                project_id: "test".to_string(),
+                command_id: None,
+                display_name: "Test".to_string(),
+                cwd,
+                command: command.to_string(),
+                shell: Some("powershell.exe".to_string()),
+                url: None,
+                env: BTreeMap::new(),
+                mode,
+            }
+        }
+
+        fn extract_pid_marker(text: &str, marker: &str) -> Option<u32> {
+            let mut search_from = 0;
+            while let Some(rel) = text[search_from..].find(marker) {
+                let start = search_from + rel + marker.len();
+                let rest = &text[start..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let after = &rest[digits.len()..];
+                if !digits.is_empty()
+                    && (after.starts_with('\r') || after.starts_with('\n'))
+                    && let Ok(pid) = digits.parse::<u32>()
+                {
+                    return Some(pid);
+                }
+                search_from = start;
+            }
+            None
+        }
+
+        fn spawn_and_read_markers(
+            resolved: &ResolvedCommand,
+            wait_for_parent: bool,
+        ) -> (SpawnedPty, u32, Option<u32>) {
+            let size = PtySize {
+                rows: 24,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            };
+            let spawned = spawn_managed_pty(resolved, None, size).expect("spawn_managed_pty");
+            let mut reader = spawned.master.try_clone_reader().expect("clone reader");
+
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut collected = String::new();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                let clean = strip_ansi_sequences(&collected);
+                let child_pid = extract_pid_marker(&clean, "CHILD_PID=");
+                let parent_pid = extract_pid_marker(&clean, "PARENT_PID=");
+                if let Some(cpid) = child_pid
+                    && (!wait_for_parent || parent_pid.is_some())
+                {
+                    return (spawned, cpid, parent_pid);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    panic!(
+                        "timed out waiting for PID marker; captured output: {:?}",
+                        clean
+                    );
+                }
+                if let Ok(chunk) = rx.recv_timeout(remaining) {
+                    collected.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+        }
+
+        #[test]
+        fn service_mode_kills_detached_child_on_exit() {
+            let mut guard = PidCleanupGuard::new();
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});console.log('CHILD_PID='+c.pid);c.unref();\"";
+            let resolved = make_resolved(RunMode::Service, script);
+            let (mut spawned, child_pid, _) = spawn_and_read_markers(&resolved, false);
+            guard.track(child_pid);
+
+            let status = spawned.child.wait().expect("wait shell");
+            assert_eq!(status.exit_code(), 0);
+            drop(spawned);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while is_process_alive(child_pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !is_process_alive(child_pid),
+                "service mode should terminate detached child PID {} when session closes",
+                child_pid
+            );
+        }
+
+        #[test]
+        fn launcher_mode_keeps_detached_child_alive_on_exit() {
+            let mut guard = PidCleanupGuard::new();
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});console.log('CHILD_PID='+c.pid);c.unref();\"";
+            let resolved = make_resolved(RunMode::Launcher, script);
+            let (mut spawned, child_pid, _) = spawn_and_read_markers(&resolved, false);
+            guard.track(child_pid);
+
+            let status = spawned.child.wait().expect("wait shell");
+            assert_eq!(status.exit_code(), 0);
+            drop(spawned);
+
+            thread::sleep(Duration::from_millis(800));
+            assert!(
+                is_process_alive(child_pid),
+                "launcher mode should keep detached child PID {} alive after shell exit",
+                child_pid
+            );
+        }
+
+        #[test]
+        fn launcher_mode_keeps_detached_child_alive_without_stdio_ignore() {
+            let mut guard = PidCleanupGuard::new();
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,windowsHide:true});console.log('CHILD_PID='+c.pid);c.unref();process.exit(0);\"";
+            let resolved = make_resolved(RunMode::Launcher, script);
+            let started = Instant::now();
+            let (mut spawned, child_pid, _) = spawn_and_read_markers(&resolved, false);
+            guard.track(child_pid);
+
+            let status = spawned.child.wait().expect("wait shell");
+            assert_eq!(status.exit_code(), 0);
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "launcher script should exit promptly without waiting for child timer"
+            );
+            drop(spawned);
+
+            thread::sleep(Duration::from_millis(800));
+            assert!(
+                is_process_alive(child_pid),
+                "launcher mode should keep detached child PID {} alive even without stdio:'ignore'",
+                child_pid
+            );
+        }
+
+        #[test]
+        fn service_mode_stop_kills_detached_child() {
+            let mut guard = PidCleanupGuard::new();
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});console.log('PARENT_PID='+process.pid);console.log('CHILD_PID='+c.pid);c.unref();setTimeout(()=>{},30000);\"";
+            let resolved = make_resolved(RunMode::Service, script);
+            let (mut spawned, child_pid, parent_pid) = spawn_and_read_markers(&resolved, true);
+            guard.track(child_pid);
+            if let Some(ppid) = parent_pid {
+                guard.track(ppid);
+            }
+            if let Some(shell_pid) = spawned.pid {
+                guard.track(shell_pid);
+            }
+
+            let writer = spawned.master.take_writer().expect("take writer");
+            let snap = SessionStopHandle {
+                id: "test-stop-service".to_string(),
+                session_id: 1,
+                mode: RunMode::Service,
+                writer: Arc::new(Mutex::new(writer)),
+                pid: spawned.pid,
+                exited: Arc::new((Mutex::new(false), Condvar::new())),
+                job: spawned.job.clone(),
+            };
+
+            force_kill_process_tree(&snap);
+            let _ = spawned.child.wait();
+            drop(spawned);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while is_process_alive(child_pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !is_process_alive(child_pid),
+                "stopping in service mode should kill detached child PID {}",
+                child_pid
+            );
+        }
+
+        #[test]
+        fn launcher_mode_stop_does_not_kill_detached_child() {
+            let mut guard = PidCleanupGuard::new();
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn(process.execPath,['-e','setTimeout(()=>{},30000)'],{detached:true,stdio:'ignore',windowsHide:true});console.log('PARENT_PID='+process.pid);console.log('CHILD_PID='+c.pid);c.unref();setTimeout(()=>{},30000);\"";
+            let resolved = make_resolved(RunMode::Launcher, script);
+            let (mut spawned, child_pid, parent_pid) = spawn_and_read_markers(&resolved, true);
+            guard.track(child_pid);
+            if let Some(ppid) = parent_pid {
+                guard.track(ppid);
+            }
+            if let Some(shell_pid) = spawned.pid {
+                guard.track(shell_pid);
+            }
+
+            let writer = spawned.master.take_writer().expect("take writer");
+            let snap = SessionStopHandle {
+                id: "test-stop-launcher".to_string(),
+                session_id: 2,
+                mode: RunMode::Launcher,
+                writer: Arc::new(Mutex::new(writer)),
+                pid: spawned.pid,
+                exited: Arc::new((Mutex::new(false), Condvar::new())),
+                job: spawned.job.clone(),
+            };
+
+            force_kill_process_tree(&snap);
+            let _ = spawned.child.wait();
+            drop(spawned);
+
+            thread::sleep(Duration::from_millis(800));
+            assert!(
+                is_process_alive(child_pid),
+                "stopping launcher shell must not kill detached child PID {}",
+                child_pid
+            );
+        }
+
+        #[test]
+        #[ignore = "Launches interactive notepad.exe GUI; run explicitly with --ignored --nocapture"]
+        fn verify_notepad_service_vs_launcher() {
+            let script = "node -e \"const {spawn}=require('child_process');const c=spawn('notepad.exe',[],{detached:true,stdio:'ignore'});console.log('CHILD_PID='+c.pid);c.unref();\"";
+
+            // 1. Service mode: spawned child should be cleaned up on exit
+            {
+                let mut guard = PidCleanupGuard::new();
+                let before_notepads = list_process_pids_by_name("Notepad.exe");
+                let resolved = make_resolved(RunMode::Service, script);
+                let (mut spawned, child_pid, _) = spawn_and_read_markers(&resolved, false);
+                guard.track(child_pid);
+
+                let status = spawned.child.wait().expect("wait service shell");
+                assert_eq!(status.exit_code(), 0);
+                drop(spawned);
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while is_process_alive(child_pid) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let after_notepads = list_process_pids_by_name("Notepad.exe");
+                let new_notepads: Vec<u32> = after_notepads
+                    .difference(&before_notepads)
+                    .copied()
+                    .collect();
+                for &np in &new_notepads {
+                    guard.track(np);
+                }
+                let child_alive = is_process_alive(child_pid);
+                println!(
+                    "[service] child_pid={} alive_after_exit={} new_notepad_pids={:?}",
+                    child_pid, child_alive, new_notepads
+                );
+                assert!(
+                    !child_alive,
+                    "service mode left child_pid {} alive",
+                    child_pid
+                );
+            }
+
+            // 2. Launcher mode: spawned Notepad must survive shell exit
+            {
+                let mut guard = PidCleanupGuard::new();
+                let before_notepads = list_process_pids_by_name("Notepad.exe");
+                let resolved = make_resolved(RunMode::Launcher, script);
+                let (mut spawned, child_pid, _) = spawn_and_read_markers(&resolved, false);
+                guard.track(child_pid);
+
+                let status = spawned.child.wait().expect("wait launcher shell");
+                assert_eq!(status.exit_code(), 0);
+                drop(spawned);
+
+                thread::sleep(Duration::from_millis(1500));
+                let after_notepads = list_process_pids_by_name("Notepad.exe");
+                let new_notepads: Vec<u32> = after_notepads
+                    .difference(&before_notepads)
+                    .copied()
+                    .collect();
+                for &np in &new_notepads {
+                    guard.track(np);
+                }
+                let child_alive = is_process_alive(child_pid);
+                let any_new_notepad_alive =
+                    new_notepads.iter().any(|&pid| is_process_alive(pid));
+                println!(
+                    "[launcher] child_pid={} alive_after_1500ms={} new_notepad_pids={:?} any_new_notepad_alive={}",
+                    child_pid, child_alive, new_notepads, any_new_notepad_alive
+                );
+                assert!(
+                    child_alive || any_new_notepad_alive,
+                    "launcher mode did not keep notepad alive (child_pid={}, new_notepads={:?})",
+                    child_pid,
+                    new_notepads
+                );
+            }
+        }
     }
 }

@@ -18,6 +18,8 @@ export const en: Messages = {
     folder: "Folder",
     open: "Open",
     start: "Start",
+    launch: "Launch",
+    relaunch: "Launch Again",
     stop: "Stop",
     stoppingEllipsis: "Stopping...",
     restart: "Restart",
@@ -31,6 +33,7 @@ export const en: Messages = {
     starting: "Starting",
     stopping: "Stopping",
     stopped: "Stopped",
+    launched: "Launched",
     idle: "Idle",
     ofStatus: (status: ProjectStatus): string => {
       switch (status) {
@@ -42,6 +45,8 @@ export const en: Messages = {
           return "Stopping";
         case "stopped":
           return "Stopped";
+        case "launched":
+          return "Launched";
       }
     },
   },
@@ -120,8 +125,10 @@ export const en: Messages = {
     expandModes: "Expand launch modes",
     collapseModes: "Collapse launch modes",
     startItemAria: (name: string) => `Start ${name}`,
+    relaunchItemAria: (name: string) => `Launch ${name} again`,
     stopItemAria: (name: string) => `Stop ${name}`,
     restartItemAria: (name: string) => `Restart ${name}`,
+    launcherBadge: "Launcher",
     openProjectDirAria: (name: string) => `Open ${name} directory`,
     openProjectDirTitle: (cwd: string) => `Open folder: ${cwd}`,
     startAllUnrunningTitle: "Start all stopped commands",
@@ -162,7 +169,10 @@ export const en: Messages = {
     noProjectHint:
       "Select a project on the left to view its interactive PTY terminal, or click New to add one.",
     startCurrent: "Start Current",
+    launchCurrent: "Launch Current",
+    relaunchCurrent: "Launch Again",
     stopCurrent: "Stop Current",
+    modeLauncherBadge: "Launcher",
     restartTitle: (shortcut: string) => `Restart (${shortcut})`,
     startAllTitle: "Start all stopped commands in this project",
     stopAllTitle: "Stop all running commands in this project",
@@ -199,6 +209,14 @@ export const en: Messages = {
     footerStopping: "Sending Ctrl+C and cleaning up process tree...",
     footerStarting: "Initializing pseudo-terminal...",
     footerStopped: "Process stopped · Click Start to run command",
+    footerLaunched:
+      "Launch triggered · Target app runs detached — click Launch Again to re-trigger",
+    footerLauncherRunning:
+      "Launcher script running · Detached child processes will remain alive on exit",
+    footerLauncherStopping:
+      "Stopping launcher script (detached target apps will not be killed)...",
+    footerLauncherStopped:
+      "Detached launcher ready · Click Launch to trigger target app",
     memoryBadgeTitle: (rss: string, privateMem: string, procs: number) =>
       `Memory: RSS ${rss} · Private ${privateMem} (${procs} ${procs === 1 ? "process" : "processes"})\nClick to open Memory Monitor`,
     memLabel: "mem",
@@ -279,6 +297,16 @@ export const en: Messages = {
     modeNameAria: (n: number) => `Mode ${n} name`,
     modeCmdPlaceholder: "Start command * (e.g. npm run dev)",
     modeCmdAria: (n: number) => `Mode ${n} command`,
+    modeRunModeAria: (n: number) => `Mode ${n} process mode`,
+    modeLabel: "Process Mode (mode)",
+    modeServiceOption: "Managed Service (service)",
+    modeLauncherOption: "Detached Launcher (launcher)",
+    modeServiceShort: "Service",
+    modeLauncherShort: "Launcher",
+    modeServiceHint:
+      "Binds process tree / Job Object and cleans up all child processes on stop or exit (best for Vite, APIs, dev servers)",
+    modeLauncherHint:
+      "Detached execution — spawned desktop GUI or external apps stay alive after the launcher script exits",
     modeCwdPlaceholder: "Subfolder cwd (e.g. agent-host)",
     modeCwdAria: (n: number) => `Mode ${n} subfolder`,
     modeUrlPlaceholder: "URL (optional)",

@@ -34,10 +34,13 @@ import {
   countRunningCommands,
   getBindingAggregateStatus,
   getProjectAggregateStatus,
+  isActiveStatus,
   isMultiCommandProject,
+  isStartableStatus,
   makeSessionKey,
   resolveBindingTargets,
   resolveProjectOpenUrl,
+  resolveRunMode,
 } from "../utils/projectCommands";
 
 interface SidebarProps {
@@ -90,6 +93,14 @@ function StatusLed({ status }: { status: ProjectStatus }) {
       <span
         aria-hidden="true"
         className="h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--dp-accent)]"
+      />
+    );
+  }
+  if (status === "launched") {
+    return (
+      <span
+        aria-hidden="true"
+        className="h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--dp-info)]"
       />
     );
   }
@@ -261,7 +272,7 @@ export function Sidebar({
     const q = searchQuery.trim().toLowerCase();
     return projects.filter((project) => {
       const s = getProjectAggregateStatus(project, statuses);
-      if (filterMode === "running" && s === "stopped") {
+      if (filterMode === "running" && !isActiveStatus(s)) {
         return false;
       }
       if (!q) return true;
@@ -288,7 +299,7 @@ export function Sidebar({
     const q = searchQuery.trim().toLowerCase();
     return bindings.filter((binding) => {
       const agg = getBindingAggregateStatus(binding, projects, statuses);
-      if (filterMode === "running" && agg === "stopped") {
+      if (filterMode === "running" && !isActiveStatus(agg)) {
         return false;
       }
       if (!q) return true;
@@ -356,7 +367,9 @@ export function Sidebar({
     const status = getProjectAggregateStatus(project, statuses);
     const isSelected = project.id === selectedId;
     const isRunning = status === "running";
+    const isLaunched = status === "launched";
     const isTransitioning = status === "starting" || status === "stopping";
+    const projectMode = resolveRunMode(project);
     const isConfirmingDelete = confirmDeleteId === project.id;
     const commands = project.commands ?? [];
     const runningCmdCount = countRunningCommands(project, statuses);
@@ -418,7 +431,7 @@ export function Sidebar({
               ? "bg-[var(--dp-accent)]"
               : isTransitioning
                 ? "bg-[var(--dp-warning)]"
-                : isSelected
+                : isLaunched || isSelected
                   ? "bg-[var(--dp-info)]"
                   : "bg-transparent"
           }`}
@@ -454,16 +467,22 @@ export function Sidebar({
                     ? `${runningCmdCount}/${commands.length}`
                     : m.sidebar.commandsCount(commands.length)}
                 </span>
-              ) : (
-                status !== "stopped" && (
-                  <span
-                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                      status === "running"
-                        ? "border border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]"
+              ) : status !== "stopped" ? (
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    status === "running"
+                      ? "border border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]"
+                      : status === "launched"
+                        ? "border border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
                         : "border border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] text-[var(--dp-warning-text)]"
-                    }`}
-                  >
-                    {m.status.ofStatus(status)}
+                  }`}
+                >
+                  {m.status.ofStatus(status)}
+                </span>
+              ) : (
+                projectMode === "launcher" && (
+                  <span className="shrink-0 rounded border border-[var(--dp-border)] bg-[var(--dp-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dp-fg-muted)]">
+                    {m.sidebar.launcherBadge}
                   </span>
                 )
               )}
@@ -478,7 +497,7 @@ export function Sidebar({
             <div className="flex shrink-0 items-center gap-1 select-none">
               {isMulti ? (
                 <>
-                  {status !== "stopped" && (
+                  {isActiveStatus(status) && (
                     <button
                       type="button"
                       disabled={status === "stopping"}
@@ -519,12 +538,18 @@ export function Sidebar({
                     )}
                   </button>
                 </>
-              ) : status === "stopped" ? (
+              ) : isStartableStatus(status) ? (
                 <button
                   type="button"
                   onClick={() => onStart(project.id)}
-                  aria-label={m.sidebar.startItemAria(project.name)}
-                  title={m.common.start}
+                  aria-label={
+                    status === "launched"
+                      ? m.sidebar.relaunchItemAria(project.name)
+                      : m.sidebar.startItemAria(project.name)
+                  }
+                  title={
+                    status === "launched" ? m.common.relaunch : m.common.start
+                  }
                   className={`cursor-pointer rounded p-1.5 text-[var(--dp-accent-text)] transition-colors hover:bg-[var(--dp-accent-soft)] ${FOCUS_RING}`}
                 >
                   <Play
@@ -585,6 +610,7 @@ export function Sidebar({
                 {commands.map((cmd) => {
                   const cmdKey = makeSessionKey(project.id, cmd.id);
                   const cmdStatus = statuses[cmdKey] ?? "stopped";
+                  const cmdMode = resolveRunMode(project, cmd);
                   const isCmdSelected =
                     isSelected && selectedCommandId === cmd.id;
                   const isCmdTransitioning =
@@ -610,9 +636,11 @@ export function Sidebar({
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                             cmdStatus === "running"
                               ? "bg-[var(--dp-accent)]"
-                              : isCmdTransitioning
-                                ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
-                                : "bg-[var(--dp-fg-muted)]"
+                              : cmdStatus === "launched"
+                                ? "bg-[var(--dp-info)]"
+                                : isCmdTransitioning
+                                  ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
+                                  : "bg-[var(--dp-fg-muted)]"
                           }`}
                         />
                         <span
@@ -624,12 +652,17 @@ export function Sidebar({
                         >
                           {cmd.name}
                         </span>
+                        {cmdMode === "launcher" && (
+                          <span className="shrink-0 rounded border border-[var(--dp-border)] bg-[var(--dp-surface)] px-1 py-px text-[9px] text-[var(--dp-fg-muted)]">
+                            {m.sidebar.launcherBadge}
+                          </span>
+                        )}
                         {cmd.cwd && (
                           <span className="shrink-0 rounded border border-[var(--dp-border)] bg-[var(--dp-surface)] px-1 py-px font-mono-dev text-[9px] text-[var(--dp-fg-muted)]">
                             {cmd.cwd}
                           </span>
                         )}
-                        {cmdStatus !== "stopped" &&
+                        {isActiveStatus(cmdStatus) &&
                           sessionMemoryMap?.[cmdKey] &&
                           sessionMemoryMap[cmdKey].rssBytes > 0 && (
                             <span className="shrink-0 font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-muted)]">
@@ -641,12 +674,20 @@ export function Sidebar({
                       </button>
 
                       <div className="flex shrink-0 items-center gap-0.5 select-none">
-                        {cmdStatus === "stopped" ? (
+                        {isStartableStatus(cmdStatus) ? (
                           <button
                             type="button"
                             onClick={() => onStart(project.id, cmd.id)}
-                            aria-label={m.sidebar.startItemAria(cmd.name)}
-                            title={m.sidebar.startItemAria(cmd.name)}
+                            aria-label={
+                              cmdStatus === "launched"
+                                ? m.sidebar.relaunchItemAria(cmd.name)
+                                : m.sidebar.startItemAria(cmd.name)
+                            }
+                            title={
+                              cmdStatus === "launched"
+                                ? m.common.relaunch
+                                : m.sidebar.startItemAria(cmd.name)
+                            }
                             className={`cursor-pointer rounded p-1 text-[var(--dp-accent-text)] transition-colors hover:bg-[var(--dp-accent-soft)] ${FOCUS_RING}`}
                           >
                             <Play
@@ -1148,7 +1189,9 @@ export function Sidebar({
                                 className={`inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
                                   itemStatus === "running"
                                     ? "border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]"
-                                    : "border-[var(--dp-border)] bg-[var(--dp-bg)] text-[var(--dp-fg-secondary)] hover:border-[var(--dp-info-border)] hover:text-[var(--dp-fg)]"
+                                    : itemStatus === "launched"
+                                      ? "border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
+                                      : "border-[var(--dp-border)] bg-[var(--dp-bg)] text-[var(--dp-fg-secondary)] hover:border-[var(--dp-info-border)] hover:text-[var(--dp-fg)]"
                                 } ${FOCUS_RING}`}
                               >
                                 <span
@@ -1156,10 +1199,12 @@ export function Sidebar({
                                   className={`h-1 w-1 rounded-full ${
                                     itemStatus === "running"
                                       ? "bg-[var(--dp-accent)]"
-                                      : itemStatus === "starting" ||
-                                          itemStatus === "stopping"
-                                        ? "bg-[var(--dp-warning)]"
-                                        : "bg-[var(--dp-fg-muted)]"
+                                      : itemStatus === "launched"
+                                        ? "bg-[var(--dp-info)]"
+                                        : itemStatus === "starting" ||
+                                            itemStatus === "stopping"
+                                          ? "bg-[var(--dp-warning)]"
+                                          : "bg-[var(--dp-fg-muted)]"
                                   }`}
                                 />
                                 <span className="max-w-[140px] truncate">

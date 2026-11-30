@@ -35,6 +35,9 @@ Modern full-stack development, microservice debugging, multi-package monorepos, 
 
 ### 1. Multi-Project & Multi-Command Orchestration
 - **Single & Multi-Command Projects**: Configure a single start command or multiple launch modes (`API`, `Worker`, `Web`, `Storybook`) per project, each backed by an isolated interactive PTY session tab.
+- **Dual Process-Hosting Modes (`service` / `launcher`)**: Switch process lifecycle mode at either project or command level (legacy configs default to `service`):
+  - `service` (default, managed foreground service): Binds the process tree and Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), cleaning up all descendant processes on stop or exit so `vite`, `java`, or `python` never leave orphan processes.
+  - `launcher` (detached fire-and-forget mode): Skips the kill-on-close Job Object and never kills spawned child trees when the launcher script exits (`exit 0`) or is stopped — ideal for `npm start` scripts that spawn desktop GUI apps or external clients. Displays a **Launched** state and can be re-triggered at any time.
 - **Granular Runtime Overrides**: Per-project and per-command working directory (`cwd`), custom shell (`pwsh`, `powershell`, `cmd`, `zsh`, `bash`), environment variables (including bulk `.env` paste & parse), and `autoStart` on launch.
 - **Clone & Drag-and-Drop Reorder**: Duplicate existing projects in one click and reorder projects, groups, and bindings via drag-and-drop.
 
@@ -56,7 +59,7 @@ Pick any local folder and DevPanel automatically inspects manifests to pre-fill 
 ### 5. Native Desktop Polish, Memory Monitor & Mini Mode
 - **Real-Time Memory Monitor (`Ctrl + M`)**: Cross-platform tracking of system RAM, full process-tree usage per managed service, and top system processes with a 60-sample live SVG sparkline, sortable tables, and direct jump/restart/stop controls.
 - **Mini Floating Mode & Always-on-Top (`Ctrl + Shift + M` / `Ctrl + Shift + T`)**: Collapse into a compact, draggable, always-on-top mini window focused on running services, bindings, and live memory without interrupting active PTY sessions, restoring exact window bounds and pin state on exit.
-- **Zero-Orphan Cleanup & WebView2 Hardening**: Sends `Ctrl+C` first for graceful shutdown, then escalates to Windows **Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `taskkill /F /T`** or Unix process-group `SIGTERM` → `SIGKILL`; disables native WebView2 context menus and browser/DevTools shortcuts on Windows.
+- **Zero-Orphan Cleanup & WebView2 Hardening**: In `service` mode, sends `Ctrl+C` first for graceful shutdown, then escalates to Windows **Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `taskkill /F /T`** or Unix process-group `SIGTERM` → `SIGKILL` (detached apps triggered in `launcher` mode are left untouched); disables native WebView2 context menus and browser/DevTools shortcuts on Windows.
 - **System Tray & Single-Instance Guard**: Optionally minimize to the system tray on close (with live running process count in the tray tooltip) and focus the existing window on second launch.
 - **5 Built-in Themes & Full Bilingual UI**: Includes *Midnight*, *Obsidian*, *Nord*, *Daylight*, and *Warm Paper* themes (plus OS sync and dark-terminal-in-light-mode option), with full **English & Simplified Chinese (`zh-CN`)** localization across both React UI and native Rust tray/dialogs.
 
@@ -73,6 +76,7 @@ Download prebuilt installers from [**GitHub Releases**](https://github.com/WuDuK
 ## Configuration (`~/.dev-panel/projects.json`)
 
 All projects, groups, and launch bindings are stored in `~/.dev-panel/projects.json` (`C:\Users\<User>\.dev-panel\projects.json` on Windows).
+Both projects and sub-commands support an optional `"mode": "service" | "launcher"` field (defaults to `"service"` when omitted for backward compatibility).
 DevPanel watches this file via `notify` for **live hot-reload** on external edits, and provides **Export Backup / Merge Import / Replace Import** in **Settings → General**.
 
 ```json
@@ -91,6 +95,13 @@ DevPanel watches this file via `notify` for **live hot-reload** on external edit
       "env": {
         "NODE_ENV": "development"
       }
+    },
+    {
+      "id": "desktop-studio",
+      "name": "Desktop Studio",
+      "cwd": "D:/Code/studio",
+      "command": "npm start",
+      "mode": "launcher"
     },
     {
       "id": "platform-monorepo",

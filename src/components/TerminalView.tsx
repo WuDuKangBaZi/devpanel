@@ -60,9 +60,12 @@ import {
 import {
   countRunningCommands,
   getProjectSessionKeys,
+  isActiveStatus,
   isMultiCommandProject,
+  isStartableStatus,
   makeSessionKey,
   resolveCommandCwd,
+  resolveRunMode,
   resolveSessionOpenUrl,
 } from "../utils/projectCommands";
 
@@ -796,6 +799,8 @@ function StatusBadge({
       "border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] text-[var(--dp-warning-text)]",
     stopping:
       "border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] text-[var(--dp-warning-text)]",
+    launched:
+      "border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]",
     stopped:
       "border-[var(--dp-border)] bg-[var(--dp-surface)] text-[var(--dp-fg-secondary)]",
   };
@@ -803,6 +808,7 @@ function StatusBadge({
     running: "bg-[var(--dp-accent)]",
     starting: "bg-[var(--dp-warning)] motion-safe:animate-pulse",
     stopping: "bg-[var(--dp-warning)] motion-safe:animate-pulse",
+    launched: "bg-[var(--dp-info)]",
     stopped: "bg-[var(--dp-fg-muted)]",
   };
   return (
@@ -814,7 +820,7 @@ function StatusBadge({
         className={`h-1.5 w-1.5 rounded-full ${dotStyles[status]}`}
       />
       <span>{m.status.ofStatus(status)}</span>
-      {status === "stopped" && exitCode !== null && (
+      {(status === "stopped" || status === "launched") && exitCode !== null && (
         <span className="font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-muted)]">
           (exit {exitCode})
         </span>
@@ -1100,7 +1106,7 @@ export function TerminalView({
   }, [activeSessionKey]);
 
   useEffect(() => {
-    if (activeSessionStatus === "stopped") {
+    if (!isActiveStatus(activeSessionStatus)) {
       setMemDetailsOpen(false);
     }
   }, [activeSessionStatus]);
@@ -1144,6 +1150,7 @@ export function TerminalView({
     : selectedProject.command;
 
   const status: ProjectStatus = activeSessionStatus;
+  const activeMode = resolveRunMode(selectedProject, activeCommand);
   const exitCode = exitCodes[activeSessionKey] ?? null;
   const isTransitioning = status === "starting" || status === "stopping";
   const activeSize = sizesById[activeSessionKey];
@@ -1223,7 +1230,12 @@ export function TerminalView({
               </span>
             )}
             <StatusBadge status={status} exitCode={exitCode} />
-            {status !== "stopped" && (
+            {activeMode === "launcher" && (
+              <span className="shrink-0 rounded border border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dp-info-text)]">
+                {m.terminal.modeLauncherBadge}
+              </span>
+            )}
+            {isActiveStatus(status) && (
               <button
                 type="button"
                 aria-expanded={memDetailsOpen}
@@ -1302,14 +1314,24 @@ export function TerminalView({
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 select-none">
             {/* Primary Process Controls for active command */}
-            {status === "stopped" ? (
+            {isStartableStatus(status) ? (
               <button
                 type="button"
                 onClick={() => onStart(selectedProject.id, activeCommandId)}
                 className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-[var(--dp-accent)] px-3 py-1.5 text-xs font-semibold text-[var(--dp-accent-fg)] transition-colors duration-150 hover:bg-[var(--dp-accent-hover)] ${FOCUS_RING}`}
               >
                 <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                {isMulti ? m.terminal.startCurrent : m.common.start}
+                {activeMode === "launcher"
+                  ? status === "launched"
+                    ? isMulti
+                      ? m.terminal.relaunchCurrent
+                      : m.common.relaunch
+                    : isMulti
+                      ? m.terminal.launchCurrent
+                      : m.common.launch
+                  : isMulti
+                    ? m.terminal.startCurrent
+                    : m.common.start}
               </button>
             ) : (
               <>
@@ -1529,9 +1551,11 @@ export function TerminalView({
                     className={`h-1.5 w-1.5 rounded-full ${
                       cmdStatus === "running"
                         ? "bg-[var(--dp-accent)]"
-                        : isTabTransitioning
-                          ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
-                          : "bg-[var(--dp-fg-muted)]"
+                        : cmdStatus === "launched"
+                          ? "bg-[var(--dp-info)]"
+                          : isTabTransitioning
+                            ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
+                            : "bg-[var(--dp-fg-muted)]"
                     }`}
                   />
                   <span>{cmd.name}</span>
@@ -1540,7 +1564,7 @@ export function TerminalView({
                       {cmd.cwd}
                     </span>
                   )}
-                  {cmdStatus !== "stopped" &&
+                  {isActiveStatus(cmdStatus) &&
                     sessionMemoryMap?.[key] &&
                     sessionMemoryMap[key].rssBytes > 0 && (
                       <span className="rounded border border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] px-1 py-px font-mono-dev text-[10px] tabular-nums text-[var(--dp-accent-text)]">
@@ -1598,7 +1622,7 @@ export function TerminalView({
             </span>
           </div>
 
-          {status !== "stopped" && (
+          {isActiveStatus(status) && (
             <div className="inline-flex flex-wrap items-center gap-1.5 rounded border border-[var(--dp-border)] bg-[var(--dp-bg)] px-2 py-0.5 text-[var(--dp-fg-secondary)]">
               <span className="text-[var(--dp-fg-muted)]">
                 {m.terminal.memLabel}
@@ -1658,7 +1682,7 @@ export function TerminalView({
         </div>
 
         {/* Inline Expandable Session Process Tree Memory Breakdown */}
-        {memDetailsOpen && status !== "stopped" && activeSessionMemory && (
+        {memDetailsOpen && isActiveStatus(status) && activeSessionMemory && (
           <div
             id={memDetailsId}
             className="mt-2 rounded-lg border border-[var(--dp-border)] bg-[var(--dp-bg)]/90 px-3 py-2 text-[11px]"
@@ -1881,27 +1905,37 @@ export function TerminalView({
             className={`h-1.5 w-1.5 rounded-full ${
               status === "running"
                 ? "bg-[var(--dp-accent)]"
-                : status === "starting" || status === "stopping"
-                  ? "bg-[var(--dp-warning)]"
-                  : "bg-[var(--dp-fg-muted)]"
+                : status === "launched"
+                  ? "bg-[var(--dp-info)]"
+                  : status === "starting" || status === "stopping"
+                    ? "bg-[var(--dp-warning)]"
+                    : "bg-[var(--dp-fg-muted)]"
             }`}
           />
           <span>
             {status === "running"
-              ? m.terminal.footerRunning(
-                  formatShortcut("Ctrl+F", platform),
-                  formatClickShortcut(platform, locale)
-                )
-              : status === "stopping"
-                ? m.terminal.footerStopping
-                : status === "starting"
-                  ? m.terminal.footerStarting
-                  : m.terminal.footerStopped}
+              ? activeMode === "launcher"
+                ? m.terminal.footerLauncherRunning
+                : m.terminal.footerRunning(
+                    formatShortcut("Ctrl+F", platform),
+                    formatClickShortcut(platform, locale)
+                  )
+              : status === "launched"
+                ? m.terminal.footerLaunched
+                : status === "stopping"
+                  ? activeMode === "launcher"
+                    ? m.terminal.footerLauncherStopping
+                    : m.terminal.footerStopping
+                  : status === "starting"
+                    ? m.terminal.footerStarting
+                    : activeMode === "launcher"
+                      ? m.terminal.footerLauncherStopped
+                      : m.terminal.footerStopped}
           </span>
         </div>
 
         <div className="flex items-center gap-3 font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-secondary)]">
-          {status !== "stopped" &&
+          {isActiveStatus(status) &&
             activeSessionMemory &&
             activeSessionMemory.rssBytes > 0 && (
               <>

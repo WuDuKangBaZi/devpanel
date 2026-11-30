@@ -1,4 +1,11 @@
-export type ProjectStatus = "stopped" | "starting" | "running" | "stopping";
+export type ProjectStatus =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "launched";
+
+export type RunMode = "service" | "launcher";
 
 export interface ProjectCommand {
   id: string;
@@ -9,6 +16,7 @@ export interface ProjectCommand {
   url?: string;
   env?: Record<string, string>;
   autoStart?: boolean;
+  mode?: RunMode;
 }
 
 export interface ProjectConfig {
@@ -22,6 +30,7 @@ export interface ProjectConfig {
   commands?: ProjectCommand[];
   env?: Record<string, string>;
   autoStart?: boolean;
+  mode?: RunMode;
 }
 
 export interface CommandOption {

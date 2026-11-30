@@ -3,7 +3,23 @@ import type {
   ProjectCommand,
   ProjectConfig,
   ProjectStatus,
+  RunMode,
 } from "../types/project";
+
+export function isActiveStatus(status: ProjectStatus): boolean {
+  return status === "running" || status === "starting" || status === "stopping";
+}
+
+export function isStartableStatus(status: ProjectStatus): boolean {
+  return status === "stopped" || status === "launched";
+}
+
+export function resolveRunMode(
+  project: ProjectConfig,
+  command?: ProjectCommand | null
+): RunMode {
+  return command?.mode ?? project.mode ?? "service";
+}
 
 export function makeSessionKey(
   projectId: string,
@@ -71,16 +87,19 @@ export function getProjectAggregateStatus(
   const keys = getProjectSessionKeys(project);
   let hasStarting = false;
   let hasStopping = false;
+  let hasLaunched = false;
 
   for (const key of keys) {
     const s = statuses[key] ?? "stopped";
     if (s === "running") return "running";
     if (s === "starting") hasStarting = true;
     if (s === "stopping") hasStopping = true;
+    if (s === "launched") hasLaunched = true;
   }
 
   if (hasStarting) return "starting";
   if (hasStopping) return "stopping";
+  if (hasLaunched) return "launched";
   return "stopped";
 }
 
@@ -176,16 +195,19 @@ export function getBindingAggregateStatus(
   const items = resolveBindingTargets(binding, projects);
   let hasStarting = false;
   let hasStopping = false;
+  let hasLaunched = false;
 
   for (const item of items) {
     const s = statuses[item.sessionKey] ?? "stopped";
     if (s === "running") return "running";
     if (s === "starting") hasStarting = true;
     if (s === "stopping") hasStopping = true;
+    if (s === "launched") hasLaunched = true;
   }
 
   if (hasStarting) return "starting";
   if (hasStopping) return "stopping";
+  if (hasLaunched) return "launched";
   return "stopped";
 }
 

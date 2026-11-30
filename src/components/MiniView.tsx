@@ -27,6 +27,8 @@ import { formatShortcut, type PlatformId } from "../utils/platform";
 import {
   countBindingRunning,
   getBindingAggregateStatus,
+  isActiveStatus,
+  isStartableStatus,
 } from "../utils/projectCommands";
 import { AppLogo } from "./AppLogo";
 
@@ -102,7 +104,7 @@ export function MiniView({
   );
 
   const runningItems = useMemo(
-    () => allItems.filter((item) => item.status !== "stopped"),
+    () => allItems.filter((item) => isActiveStatus(item.status)),
     [allItems]
   );
 
@@ -383,9 +385,11 @@ export function MiniView({
                     className={`h-2 w-2 shrink-0 rounded-full ${
                       isRunning
                         ? "bg-[var(--dp-accent)]"
-                        : isTransitioning
-                          ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
-                          : "bg-[var(--dp-fg-muted)]"
+                        : item.status === "launched"
+                          ? "bg-[var(--dp-info)]"
+                          : isTransitioning
+                            ? "bg-[var(--dp-warning)] motion-safe:animate-pulse"
+                            : "bg-[var(--dp-fg-muted)]"
                     }`}
                   />
                   <span className="truncate text-xs font-medium text-[var(--dp-fg)]">
@@ -399,22 +403,34 @@ export function MiniView({
                 </button>
 
                 <div className="flex shrink-0 items-center gap-1 select-none">
-                  {item.status !== "stopped" && item.rssBytes > 0 && (
+                  {isActiveStatus(item.status) && item.rssBytes > 0 && (
                     <span className="font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-muted)]">
                       {formatBytesCompact(item.rssBytes)}
                     </span>
                   )}
 
-                  {item.status === "stopped" ? (
+                  {isStartableStatus(item.status) ? (
                     <button
                       type="button"
                       onClick={() => onStart(item.projectId, item.commandId)}
-                      aria-label={m.sidebar.startItemAria(
-                        item.subtitle
-                          ? `${item.title} ${item.subtitle}`
-                          : item.title
-                      )}
-                      title={m.common.start}
+                      aria-label={
+                        item.status === "launched"
+                          ? m.sidebar.relaunchItemAria(
+                              item.subtitle
+                                ? `${item.title} ${item.subtitle}`
+                                : item.title
+                            )
+                          : m.sidebar.startItemAria(
+                              item.subtitle
+                                ? `${item.title} ${item.subtitle}`
+                                : item.title
+                            )
+                      }
+                      title={
+                        item.status === "launched"
+                          ? m.common.relaunch
+                          : m.common.start
+                      }
                       className={`cursor-pointer rounded p-1 text-[var(--dp-accent-text)] hover:bg-[var(--dp-accent-soft)] ${FOCUS_RING}`}
                     >
                       <Play

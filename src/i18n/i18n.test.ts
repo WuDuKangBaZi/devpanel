@@ -25,6 +25,8 @@ test("en and zh-CN dictionaries have identical key structure", () => {
 test("parameterized i18n formatters produce non-empty localized text", () => {
   assert.equal(zhCN.status.ofStatus("running"), "运行中");
   assert.equal(en.status.ofStatus("running"), "Running");
+  assert.equal(zhCN.status.ofStatus("launched"), "已触发");
+  assert.equal(en.status.ofStatus("launched"), "Launched");
   assert.match(zhCN.toasts.projectSaved("Web"), /Web/);
   assert.match(en.toasts.projectSaved("Web"), /Web/);
   assert.equal(en.sidebar.commandsCount(1), "1 cmd");
