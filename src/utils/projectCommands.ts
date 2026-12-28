@@ -160,6 +160,7 @@ export function resolveBindingTargets(
         label: `${project.name} · ${cmd.name}`,
       });
     } else {
+      if (target.commandId) continue;
       const sessionKey = project.id;
       if (seenKeys.has(sessionKey)) continue;
       seenKeys.add(sessionKey);

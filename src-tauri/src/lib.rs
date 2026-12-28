@@ -14,7 +14,7 @@ use std::thread;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, RunEvent, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
 
 pub struct ExitGuard(pub AtomicBool);
@@ -45,7 +45,9 @@ fn harden_windows_webview(window: &tauri::WebviewWindow) {
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
-        let _ = window.show();
+        if window.show().is_ok() {
+            let _ = window.emit("main-window-visible", true);
+        }
         let _ = window.set_focus();
     }
 }
@@ -148,7 +150,9 @@ pub fn run() {
                     api.prevent_close();
                     let close_to_tray = window.state::<CloseToTray>();
                     if close_to_tray.0.load(Ordering::SeqCst) {
-                        let _ = window.hide();
+                        if window.hide().is_ok() {
+                            let _ = window.emit("main-window-visible", false);
+                        }
                     } else {
                         shutdown_gracefully(window.app_handle());
                     }

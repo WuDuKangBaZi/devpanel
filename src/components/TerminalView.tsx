@@ -36,6 +36,7 @@ import {
   TextSelect,
   X,
 } from "lucide-react";
+import { recentTerminals } from "../utils/terminalStream";
 import type { OutputChunk } from "../hooks/useDevPanel";
 import type { AppSettings, CursorStyle } from "../hooks/useSettings";
 import { useI18n } from "../i18n";
@@ -135,7 +136,6 @@ interface TerminalContextMenuState {
   hasSelection: boolean;
 }
 
-const MAX_STOPPED_MOUNTED = 6;
 
 const SEARCH_DECORATIONS = {
   matchBackground: "#475569",
@@ -959,48 +959,10 @@ export function TerminalView({
       : selectedProject.id;
   }, [selectedProject, activeCommand]);
 
-  // Mount terminal instances lazily with LRU eviction for stopped inactive panes
   useEffect(() => {
-    const validKeys = new Set(projects.flatMap(getProjectSessionKeys));
-    setMountedIds((prev) => {
-      let next = prev.filter((id) => validKeys.has(id));
-
-      if (activeSessionKey && validKeys.has(activeSessionKey)) {
-        next = [...next.filter((id) => id !== activeSessionKey), activeSessionKey];
-      }
-
-      for (const key of validKeys) {
-        const s = statuses[key];
-        if (
-          (s === "running" || s === "starting" || s === "stopping") &&
-          !next.includes(key)
-        ) {
-          next.push(key);
-        }
-      }
-
-      const stoppedInactive = next.filter((id) => {
-        if (id === activeSessionKey) return false;
-        const s = statuses[id] ?? "stopped";
-        return s === "stopped";
-      });
-
-      if (stoppedInactive.length > MAX_STOPPED_MOUNTED) {
-        const toEvict = new Set(
-          stoppedInactive.slice(0, stoppedInactive.length - MAX_STOPPED_MOUNTED)
-        );
-        next = next.filter((id) => !toEvict.has(id));
-      }
-
-      if (
-        next.length === prev.length &&
-        next.every((id, idx) => id === prev[idx])
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, [projects, activeSessionKey, statuses]);
+    const valid = new Set(projects.flatMap(getProjectSessionKeys));
+    setMountedIds(prev => recentTerminals(prev, valid, isVisible ? activeSessionKey : null));
+  }, [projects, activeSessionKey, isVisible]);
 
   useEffect(() => {
     setCopiedCwd(false);

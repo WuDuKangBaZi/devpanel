@@ -5,6 +5,7 @@ import type {
   MemorySnapshot,
   SessionMemoryInfo,
 } from "../types/project";
+import { MemoryPoller, memoryPeriod } from "../utils/memoryPolling";
 import { buildSessionMemoryMap } from "../utils/memoryFormat";
 
 export type MemoryRefreshInterval = 1000 | 2000 | 5000;
@@ -13,11 +14,11 @@ export interface UseMemoryMonitorOptions {
   isModalOpen: boolean;
   includeTopProcesses: boolean;
   activeSessionSignature?: string;
+  visible?: boolean;
 }
 
 const MAX_HISTORY_POINTS = 60;
 const MAX_SESSION_HISTORY_POINTS = 30;
-const BACKGROUND_POLL_MS = 3000;
 const TOP_PROCESSES_LIMIT = 30;
 
 function getErrorMessage(err: unknown): string {
@@ -32,6 +33,7 @@ export function useMemoryMonitor({
   isModalOpen,
   includeTopProcesses,
   activeSessionSignature = "",
+  visible = true,
 }: UseMemoryMonitorOptions) {
   const [snapshot, setSnapshot] = useState<MemorySnapshot | null>(null);
   const [history, setHistory] = useState<MemoryHistoryPoint[]>([]);
@@ -44,21 +46,17 @@ export function useMemoryMonitor({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const inFlightRef = useRef(false);
+  const [poller] = useState(() => new MemoryPoller());
   const hasSnapshotRef = useRef(false);
   const optionsRef = useRef({ isModalOpen, includeTopProcesses });
   optionsRef.current = { isModalOpen, includeTopProcesses };
 
-  const fetchSnapshot = useCallback(async (withTopOverride?: boolean) => {
-    if (inFlightRef.current) return;
-    inFlightRef.current = true;
-
+  const fetchSnapshot = useCallback(async () => {
     if (!hasSnapshotRef.current) {
       setLoading(true);
     }
 
     const wantTop =
-      withTopOverride ??
       (optionsRef.current.isModalOpen && optionsRef.current.includeTopProcesses);
 
     try {
@@ -121,78 +119,21 @@ export function useMemoryMonitor({
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
-      inFlightRef.current = false;
       setLoading(false);
     }
   }, []);
 
   const refreshNow = useCallback(() => {
-    void fetchSnapshot();
-  }, [fetchSnapshot]);
+    if (visible) void poller.refresh(fetchSnapshot);
+  }, [fetchSnapshot, poller, visible]);
 
   const clearHistory = useCallback(() => {
     setHistory([]);
   }, []);
 
-  useEffect(() => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      return;
-    }
-    void fetchSnapshot();
-  }, [isModalOpen, includeTopProcesses, fetchSnapshot]);
-
-  useEffect(() => {
-    if (!activeSessionSignature) {
-      void fetchSnapshot();
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      void fetchSnapshot();
-    }, 450);
-    return () => window.clearTimeout(timer);
-  }, [activeSessionSignature, fetchSnapshot]);
-
-  useEffect(() => {
-    if (isModalOpen && paused) {
-      return;
-    }
-
-    const period = isModalOpen ? intervalMs : BACKGROUND_POLL_MS;
-    const timer = window.setInterval(() => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      void fetchSnapshot();
-    }, period);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [isModalOpen, paused, intervalMs, fetchSnapshot]);
-
-  useEffect(() => {
-    const handleVisibility = () => {
-      if (
-        document.visibilityState === "visible" &&
-        !(optionsRef.current.isModalOpen && paused)
-      ) {
-        void fetchSnapshot();
-      }
-    };
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [paused, fetchSnapshot]);
+  const period = memoryPeriod(visible, paused, isModalOpen, intervalMs, !!activeSessionSignature);
+  useEffect(() => poller.watch(period, fetchSnapshot),
+    [poller, period, fetchSnapshot, isModalOpen, includeTopProcesses, activeSessionSignature]);
 
   const sessionMemoryMap = useMemo<Record<string, SessionMemoryInfo>>(
     () => buildSessionMemoryMap(snapshot?.sessions ?? []),

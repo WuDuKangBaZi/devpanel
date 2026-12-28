@@ -125,6 +125,14 @@ describe("projectCommands helpers", () => {
     );
   });
 
+  it("does not redirect a removed subcommand to a new single command", () => {
+    const resolved = resolveBindingTargets(
+      { id: "b", name: "B", targets: [{ projectId: "db", commandId: "removed" }] },
+      [{ id: "db", name: "DB", cwd: "/db", command: "new" }]
+    );
+    assert.deepEqual(resolved, []);
+  });
+
   it("resolves binding targets and deduplicates repeated entries", () => {
     const projects: ProjectConfig[] = [
       { id: "db", name: "DB", cwd: "/db", command: "docker compose up" },

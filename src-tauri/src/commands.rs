@@ -37,6 +37,7 @@ pub async fn save_project(
         .map(str::to_string);
     let new_id = project.id.trim().to_string();
 
+    let payload = config.upsert_project(project, trimmed_prev.as_deref())?;
     if let Some(old_id) = trimmed_prev.as_ref()
         && old_id != &new_id
     {
@@ -50,7 +51,7 @@ pub async fn save_project(
         .await;
     }
 
-    config.upsert_project(project, trimmed_prev.as_deref())
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -62,7 +63,7 @@ pub async fn delete_project(
     let app_clone = app.clone();
     let id_clone = id.clone();
 
-    // Ensure all active PTY processes and buffers for this project are cleaned up before deleting
+    let payload = config.delete_project(&id)?;
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let state = app_clone.state::<PtyManager>();
         state.stop_project_sessions(&app_clone, &id_clone);
@@ -70,7 +71,7 @@ pub async fn delete_project(
     })
     .await;
 
-    config.delete_project(&id)
+    Ok(payload)
 }
 
 #[tauri::command]

@@ -15,7 +15,8 @@ import { Sidebar } from "./components/Sidebar";
 import { TerminalView } from "./components/TerminalView";
 import { TitleBar } from "./components/TitleBar";
 import { useDevPanel } from "./hooks/useDevPanel";
-import { useMemoryMonitor } from "./hooks/useMemoryMonitor";
+import { MemoryData, MemoryProvider } from "./components/MemoryProvider";
+import { useWindowVisible } from "./hooks/useWindowVisible";
 import { useSettings } from "./hooks/useSettings";
 import { useTheme } from "./hooks/useTheme";
 import {
@@ -483,12 +484,7 @@ function App() {
     [statuses]
   );
 
-  const memoryMonitor = useMemoryMonitor({
-    isModalOpen: memoryMonitorOpen,
-    includeTopProcesses:
-      memoryMonitorOpen && memoryMonitorTab === "processes",
-    activeSessionSignature,
-  });
+  const windowVisible = useWindowVisible();
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -666,13 +662,19 @@ function App() {
 
   return (
     <I18nContext.Provider value={i18n}>
+    <MemoryProvider
+      visible={windowVisible}
+      isModalOpen={memoryMonitorOpen}
+      includeTopProcesses={memoryMonitorOpen && memoryMonitorTab === "processes"}
+      activeSessionSignature={activeSessionSignature}
+    >
     <div
       className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--dp-bg)] text-[var(--dp-fg)] ${
         !isMaximized && !miniMode ? "border border-[var(--dp-border)]" : ""
       }`}
     >
       {miniMode && (
-        <MiniView
+        <MemoryData>{memoryMonitor => (<MiniView
           projects={projects}
           bindings={bindings}
           statuses={statuses}
@@ -706,7 +708,7 @@ function App() {
           onStartBinding={(binding) => void startBinding(binding)}
           onStopBinding={(binding) => void stopBinding(binding)}
           onOpenUrl={openUrl}
-        />
+        />)}</MemoryData>
       )}
 
       <div
@@ -716,7 +718,7 @@ function App() {
             : "flex min-h-0 flex-1 flex-col overflow-hidden"
         }
       >
-      <TitleBar
+      <MemoryData>{memoryMonitor => (<TitleBar
         runningCount={runningProjectCount}
         totalCount={projects.length}
         preference={preference}
@@ -733,10 +735,10 @@ function App() {
         onOpenSettings={openSettings}
         onOpenMemoryMonitor={() => setMemoryMonitorOpen(true)}
         onMaximizedChange={setIsMaximized}
-      />
+      />)}</MemoryData>
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar
+        <MemoryData>{memoryMonitor => (<Sidebar
           width={sidebarWidth}
           fullWidth={logCollapsed}
           searchInputRef={searchInputRef}
@@ -791,7 +793,7 @@ function App() {
           }}
           onDelete={deleteProject}
           onReorderProjects={reorderProjects}
-        />
+        />)}</MemoryData>
 
         {/* Resizable Splitter Handle */}
         {!logCollapsed && (
@@ -833,7 +835,7 @@ function App() {
               : "flex min-w-0 flex-1 overflow-hidden"
           }
         >
-          <TerminalView
+          <MemoryData>{memoryMonitor => (<TerminalView
             projects={projects}
             selectedProject={selectedProject}
             selectedCommandId={selectedCommandId}
@@ -849,7 +851,7 @@ function App() {
             terminalTheme={effectiveTerminalTheme}
             settings={settings}
             platform={platform}
-            isVisible={!logCollapsed && !miniMode}
+            isVisible={windowVisible && !logCollapsed && !miniMode}
             searchTrigger={terminalSearchTrigger}
             onCollapseLog={toggleLogPanel}
             onOpenMemoryMonitor={() => setMemoryMonitorOpen(true)}
@@ -873,7 +875,7 @@ function App() {
             onExportLog={(name, content) => void exportLogFile(name, content)}
             onClearHistory={clearHistory}
             onNotify={pushToast}
-          />
+          />)}</MemoryData>
         </div>
       </div>
       </div>
@@ -936,7 +938,7 @@ function App() {
         onOpenUrl={openUrl}
       />
 
-      <MemoryMonitorModal
+      <MemoryData>{memoryMonitor => (<MemoryMonitorModal
         isOpen={memoryMonitorOpen}
         activeTab={memoryMonitorTab}
         onTabChange={setMemoryMonitorTab}
@@ -964,7 +966,7 @@ function App() {
         onStopSession={(projectId, commandId) =>
           void stopProject(projectId, commandId)
         }
-      />
+      />)}</MemoryData>
 
       {/* Toast Notifications */}
       {toasts.length > 0 && (
@@ -1017,6 +1019,7 @@ function App() {
         </div>
       )}
     </div>
+    </MemoryProvider>
     </I18nContext.Provider>
   );
 }
