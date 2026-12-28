@@ -1,6 +1,7 @@
 mod commands;
 mod config;
 mod detector;
+mod env_file;
 mod i18n;
 mod memory_monitor;
 mod pty_manager;
@@ -155,6 +156,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            env_file::import_env_file,
+            env_file::export_env_file,
             commands::get_config,
             commands::save_project,
             commands::delete_project,

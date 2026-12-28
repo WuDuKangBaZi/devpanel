@@ -5,12 +5,16 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  Copy,
   Cpu,
+  Download,
   FolderSearch,
   Layers,
   Plus,
   RefreshCw,
   Sparkles,
+  TextSelect,
+  Upload,
   Trash2,
   X,
 } from "lucide-react";
@@ -31,6 +35,7 @@ import {
   resolveCommandCwd,
   slugifyId,
 } from "../utils/projectCommands";
+import { formatEnvText, parseEnvText } from "../utils/envParser";
 
 interface EnvRow {
   uid: string;
@@ -67,8 +72,12 @@ interface ProjectModalProps {
 const FOCUS_RING =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--dp-ring)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--dp-modal)]";
 
-const INPUT_CLASS =
-  "dp-input w-full rounded-md border border-[var(--dp-border)] bg-[var(--dp-input-bg)] px-3 py-1.5 text-xs text-[var(--dp-fg)] placeholder-[var(--dp-fg-muted)] transition-colors focus:border-[var(--dp-info)] focus:outline-none focus:ring-2 focus:ring-[var(--dp-info)]/25";
+const INPUT_BASE_CLASS =
+  "dp-input rounded-md border border-[var(--dp-border)] bg-[var(--dp-input-bg)] text-[var(--dp-fg)] placeholder-[var(--dp-fg-muted)] transition-colors focus:border-[var(--dp-info)] focus:outline-none focus:ring-2 focus:ring-[var(--dp-info)]/25";
+
+const INPUT_CLASS = `${INPUT_BASE_CLASS} w-full px-3 py-1.5 text-xs`;
+
+const ENV_INPUT_CLASS = `${INPUT_BASE_CLASS} block min-w-0 w-full cursor-text select-text px-2.5 py-2 font-mono-dev text-xs leading-5 selection:bg-[var(--dp-accent)] selection:text-[var(--dp-accent-fg)]`;
 
 let draftSeq = 1;
 function nextUid(prefix = "uid"): string {
@@ -86,7 +95,7 @@ function recordToEnvRows(env?: Record<string, string>): EnvRow[] {
 }
 
 function envRowsToRecord(rows: EnvRow[]): Record<string, string> | undefined {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const row of rows) {
     const k = row.key.trim();
     if (k) {
@@ -96,157 +105,190 @@ function envRowsToRecord(rows: EnvRow[]): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function parseDotEnvText(raw: string): EnvRow[] {
-  const rows: EnvRow[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
-    }
-    if (key) {
-      rows.push({ uid: nextUid("env"), key, value: val });
-    }
-  }
-  return rows;
-}
+const ENV_ACTION = `inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--dp-border)] bg-[var(--dp-surface)] px-2 py-1 text-[11px] font-medium text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING}`;
 
 function EnvEditorBlock({
   rows,
   onChange,
-  compact = false,
 }: {
   rows: EnvRow[];
   onChange: (next: EnvRow[]) => void;
-  compact?: boolean;
 }) {
-  const { m } = useI18n();
+  const { m: { projectModal: t } } = useI18n();
   const [pasteMode, setPasteMode] = useState(false);
   const [pasteText, setPasteText] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const id = useId();
+  const canExport = rows.some((row) => row.key.trim());
 
-  const handleImportPaste = () => {
-    const parsed = parseDotEnvText(pasteText);
-    if (parsed.length > 0) {
-      const merged = [...rows];
-      for (const item of parsed) {
-        const idx = merged.findIndex((r) => r.key.trim() === item.key);
-        if (idx >= 0) {
-          merged[idx] = { ...merged[idx], value: item.value };
-        } else {
-          merged.push(item);
-        }
-      }
-      onChange(merged);
+  const update = (next: EnvRow[]) => {
+    setNotice("");
+    onChange(next);
+  };
+
+  const mergeText = (text: string) => {
+    const entries = parseEnvText(text);
+    if (!entries.length) {
+      setNotice(t.envInvalid);
+      return;
     }
+    const merged = [...rows];
+    const indexes = new Map(rows.map((row, i) => [row.key.trim(), i]));
+    for (const entry of entries) {
+      const index = indexes.get(entry.key);
+      if (index === undefined) {
+        indexes.set(entry.key, merged.length);
+        merged.push({ uid: nextUid("env"), ...entry });
+      } else {
+        merged[index] = { ...merged[index], value: entry.value };
+      }
+    }
+    onChange(merged);
     setPasteText("");
     setPasteMode(false);
+    setNotice(t.envImported(new Set(entries.map(({ key }) => key)).size));
+  };
+
+  const transfer = async (action: "import" | "export" | "paste" | "copy") => {
+    setBusy(true);
+    setNotice("");
+    try {
+      if (action === "import" || action === "paste") {
+        const text = action === "import"
+          ? await invoke<string | null>("import_env_file")
+          : await navigator.clipboard.readText();
+        if (text !== null) mergeText(text);
+        return;
+      }
+
+      let text: string;
+      try {
+        if (rows.some((row) => !row.key.trim() && row.value)) {
+          setNotice(t.envInvalidName);
+          return;
+        }
+        text = formatEnvText(envRowsToRecord(rows) ?? {});
+      } catch {
+        setNotice(t.envInvalidName);
+        return;
+      }
+      if (action === "copy") {
+        await navigator.clipboard.writeText(text);
+        setNotice(t.envCopied);
+      } else if (await invoke<boolean>("export_env_file", { text })) {
+        setNotice(t.envExported);
+      }
+    } catch {
+      if (action === "paste") setPasteMode(true);
+      setNotice(action === "paste" || action === "copy" ? t.envClipboardFailed : t.envFileFailed);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-[var(--dp-fg-secondary)]">
-          {m.projectModal.envTitle}
+    <fieldset disabled={busy} className="min-w-0 space-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-auto text-xs font-medium text-[var(--dp-fg-secondary)]">
+          {t.envTitle}
         </span>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setPasteMode((v) => !v)}
-            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--dp-info-text)] hover:bg-[var(--dp-info-soft)] ${FOCUS_RING}`}
-          >
-            {pasteMode ? m.projectModal.cancelImportEnv : m.projectModal.pasteDotEnv}
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              onChange([...rows, { uid: nextUid("env"), key: "", value: "" }])
-            }
-            className={`inline-flex cursor-pointer items-center gap-0.5 rounded border border-[var(--dp-border)] bg-[var(--dp-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--dp-fg-secondary)] hover:text-[var(--dp-fg)] ${FOCUS_RING}`}
-          >
-            <Plus className="h-2.5 w-2.5" aria-hidden="true" />
-            {m.projectModal.addEnvVar}
-          </button>
-        </div>
+        <button type="button" className={ENV_ACTION} onClick={() => void transfer("import")}>
+          <Upload className="size-3" aria-hidden="true" />
+          {t.importEnvFile}
+        </button>
+        <button type="button" className={ENV_ACTION} disabled={!canExport} onClick={() => void transfer("export")}>
+          <Download className="size-3" aria-hidden="true" />
+          {t.exportEnvFile}
+        </button>
+        <button type="button" className={ENV_ACTION} onClick={() => update([...rows, { uid: nextUid("env"), key: "", value: "" }])}>
+          <Plus className="size-3" aria-hidden="true" />
+          {t.addEnvVar}
+        </button>
       </div>
-
+      <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-[var(--dp-info-text)]">
+        <button type="button" className={`cursor-pointer hover:underline ${FOCUS_RING}`} onClick={() => void transfer("paste")}>
+          {t.importEnvClipboard}
+        </button>
+        <button type="button" className={`cursor-pointer hover:underline ${FOCUS_RING}`} aria-expanded={pasteMode} onClick={() => { setPasteMode(!pasteMode); setNotice(""); }}>
+          {pasteMode ? t.cancelImportEnv : t.pasteDotEnv}
+        </button>
+        <button type="button" className={`ml-auto inline-flex cursor-pointer items-center gap-1 hover:underline disabled:cursor-not-allowed disabled:opacity-50 ${FOCUS_RING}`} disabled={!canExport} onClick={() => void transfer("copy")}>
+          <Copy className="size-3" aria-hidden="true" />
+          {t.copyEnv}
+        </button>
+      </div>
+      <p className="text-[11px] text-[var(--dp-fg-muted)]">{t.envTransferHint}</p>
+      {notice && <p role="status" className="text-xs text-[var(--dp-info-text)]">{notice}</p>}
       {pasteMode && (
         <div className="space-y-1.5 rounded border border-[var(--dp-border)] bg-[var(--dp-bg)]/80 p-2">
           <textarea
-            rows={3}
+            rows={5}
             value={pasteText}
+            spellCheck={false}
+            aria-label={t.pasteDotEnv}
             onChange={(e) => setPasteText(e.target.value)}
-            placeholder={"PORT=3001\nRUST_LOG=info"}
-            className={`${INPUT_CLASS} font-mono-dev text-[11px]`}
+            placeholder={t.pasteEnvPlaceholder}
+            className={`${ENV_INPUT_CLASS} resize-y`}
           />
           <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={handleImportPaste}
-              className={`cursor-pointer rounded bg-[var(--dp-accent)] px-2 py-0.5 text-[10px] font-semibold text-[var(--dp-accent-fg)] hover:bg-[var(--dp-accent-hover)] ${FOCUS_RING}`}
-            >
-              {m.projectModal.parseAndAppend}
+            <button type="button" onClick={() => mergeText(pasteText)} className={`cursor-pointer rounded bg-[var(--dp-accent)] px-2 py-1 text-xs font-semibold text-[var(--dp-accent-fg)] hover:bg-[var(--dp-accent-hover)] ${FOCUS_RING}`}>
+              {t.parseAndAppend}
             </button>
           </div>
         </div>
       )}
 
-      {rows.length > 0 && (
-        <div className="space-y-1">
-          {rows.map((row) => (
-            <div key={row.uid} className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={row.key}
-                onChange={(e) =>
-                  onChange(
-                    rows.map((r) =>
-                      r.uid === row.uid ? { ...r, key: e.target.value } : r
-                    )
-                  )
-                }
-                placeholder="KEY"
-                aria-label={m.projectModal.envKeyAria}
-                className={`${INPUT_CLASS} font-mono-dev ${
-                  compact ? "w-28 py-1 text-[11px]" : "w-36 text-[11px]"
-                }`}
-              />
-              <span className="text-[11px] text-[var(--dp-fg-muted)]">=</span>
-              <input
-                type="text"
-                value={row.value}
-                onChange={(e) =>
-                  onChange(
-                    rows.map((r) =>
-                      r.uid === row.uid ? { ...r, value: e.target.value } : r
-                    )
-                  )
-                }
-                placeholder="VALUE"
-                aria-label={m.projectModal.envValAria}
-                className={`${INPUT_CLASS} font-mono-dev flex-1 ${
-                  compact ? "py-1 text-[11px]" : "text-[11px]"
-                }`}
-              />
-              <button
-                type="button"
-                onClick={() => onChange(rows.filter((r) => r.uid !== row.uid))}
-                aria-label={m.projectModal.removeEnvAria}
-                className={`cursor-pointer rounded p-1 text-[var(--dp-fg-muted)] hover:bg-[var(--dp-danger-soft)] hover:text-[var(--dp-danger-text)] ${FOCUS_RING}`}
-              >
-                <Trash2 className="h-3 w-3" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
+      {rows.map((row) => (
+        <div key={row.uid} className="space-y-1.5 border-t border-[var(--dp-border-subtle)] pt-2">
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={row.key}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => update(rows.map((r) => r.uid === row.uid ? { ...r, key: e.target.value } : r))}
+              placeholder="KEY"
+              aria-label={t.envKeyAria}
+              className={`${ENV_INPUT_CLASS} flex-1`}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const field = document.getElementById(id + row.uid) as HTMLTextAreaElement;
+                field.focus();
+                field.select();
+              }}
+              title={t.selectEnvValue}
+              aria-label={t.selectEnvValue}
+              className={`cursor-pointer rounded p-1.5 text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
+            >
+              <TextSelect className="size-4" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => update(rows.filter((r) => r.uid !== row.uid))}
+              title={t.removeEnvAria}
+              aria-label={t.removeEnvAria}
+              className={`cursor-pointer rounded p-1.5 text-[var(--dp-fg-muted)] hover:bg-[var(--dp-danger-soft)] hover:text-[var(--dp-danger-text)] ${FOCUS_RING}`}
+            >
+              <Trash2 className="size-4" aria-hidden="true" />
+            </button>
+          </div>
+          <textarea
+            id={id + row.uid}
+            value={row.value}
+            rows={2}
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(e) => update(rows.map((r) => r.uid === row.uid ? { ...r, value: e.target.value } : r))}
+            placeholder="VALUE"
+            aria-label={t.envValAria}
+            className={`${ENV_INPUT_CLASS} min-h-14 max-h-60 resize-y field-sizing-content [overflow-wrap:anywhere]`}
+          />
         </div>
-      )}
-    </div>
+      ))}
+    </fieldset>
   );
 }
 
@@ -671,7 +713,7 @@ export function ProjectModal({
       onClose={onClose}
       {...({ closedby: "any" } as Record<string, string>)}
       style={{ boxShadow: "var(--dp-shadow)" }}
-      className="devpanel-dialog m-auto max-h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-xl overflow-hidden rounded-xl border border-[var(--dp-border)] bg-[var(--dp-modal)] p-0 text-[var(--dp-fg)]"
+      className="devpanel-dialog m-auto max-h-[calc(100vh-2rem)] w-[calc(100vw-2rem)] max-w-2xl overflow-hidden rounded-xl border border-[var(--dp-border)] bg-[var(--dp-modal)] p-0 text-[var(--dp-fg)]"
     >
       <div className="flex items-center justify-between border-b border-[var(--dp-border)] px-5 py-3.5 select-none">
         <div className="flex items-center gap-2">
@@ -1263,7 +1305,6 @@ export function ProjectModal({
                           {m.projectModal.modeAutoStart}
                         </label>
                         <EnvEditorBlock
-                          compact
                           rows={draft.envRows}
                           onChange={(nextRows) =>
                             handleUpdateCommandRow(draft._uid, {
