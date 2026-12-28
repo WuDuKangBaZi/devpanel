@@ -29,6 +29,7 @@ import type { SettingsTab } from "./SettingsModal";
 
 interface TitleBarProps {
   runningCount: number;
+  hasRetries?: boolean;
   totalCount: number;
   preference: ThemePreference;
   activeTheme: ThemeDefinition;
@@ -59,6 +60,7 @@ function getSafeWindow() {
 
 export function TitleBar({
   runningCount,
+  hasRetries,
   totalCount,
   preference,
   activeTheme,
@@ -210,7 +212,7 @@ export function TitleBar({
 
       {/* Right Interactive Controls */}
       <div className="flex h-full items-center">
-        {runningCount > 0 && (
+        {(runningCount > 0 || hasRetries) && (
           <button
             type="button"
             onClick={onStopAllProjects}

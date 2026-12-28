@@ -1,4 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Workspace } from "./hooks/useWorkspace";
+import { WorkspaceBar, type Catalog, type WorkspaceProps } from "./components/WorkspaceBar";
+import { AggregateLogs } from "./components/AggregateLogs";
 import { LogicalPosition, LogicalSize } from "@tauri-apps/api/dpi";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
@@ -14,6 +18,7 @@ import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalView } from "./components/TerminalView";
 import { TitleBar } from "./components/TitleBar";
+import { findSessionLabel } from "./hooks/devPanel/helpers";
 import { useDevPanel } from "./hooks/useDevPanel";
 import { MemoryData, MemoryProvider } from "./components/MemoryProvider";
 import { useWindowVisible } from "./hooks/useWindowVisible";
@@ -35,10 +40,12 @@ import {
   type NormalWindowSnapshot,
 } from "./utils/miniMode";
 import {
+  makeSessionKey,
   getActiveCommandId,
   getProjectAggregateStatus,
 } from "./utils/projectCommands";
 import { installWebviewGuard } from "./utils/webviewGuard";
+import { logFrontendWarn } from "./utils/logger";
 import "./App.css";
 
 const MIN_SIDEBAR_WIDTH = 260;
@@ -81,7 +88,7 @@ function readStoredMiniPinPref(): boolean {
   }
 }
 
-function App() {
+function useShell() {
   const { preference, setPreference, activeTheme, systemDark } = useTheme();
   const { settings, platform, updateSettings, resetSettings } = useSettings();
   const handleLanguageChange = useCallback(
@@ -90,15 +97,64 @@ function App() {
   );
   const i18n = useI18nController(settings.language, handleLanguageChange);
 
+  return { preference, setPreference, activeTheme, systemDark, settings, platform, updateSettings, resetSettings, i18n };
+}
+
+type Shell = ReturnType<typeof useShell>;
+type Panel = ReturnType<typeof useDevPanel>;
+type ViewProps = WorkspaceProps & { shell: Shell; counts: Record<string, number> };
+
+function App() {
+  const shell = useShell();
+  const [catalog, setCatalog] = useState<Catalog>();
+  const [visited, setVisited] = useState<string[]>([]);
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [error, setError] = useState("");
+  const changed = useCallback((next: Catalog) => {
+    setVisited(prev => prev.includes(next.active) ? prev : [...prev, next.active]);
+    setCatalog(next);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    invoke<Catalog>("workspace_catalog").then(next => { if (active) changed(next); })
+      .catch(e => { if (active) setError(String(e)); });
+    return () => { active = false; };
+  }, [changed]);
+  if (!catalog) return <div role="status">{error || "…"}</div>;
+  return visited.map((id, index) => <Workspace.Provider key={id} value={id}>
+    <WorkspaceController shell={shell} catalog={catalog} changed={changed} counts={counts}
+      id={id} startup={index === 0} setCounts={setCounts}/>
+  </Workspace.Provider>);
+}
+
+// 已访问空间保留生命周期和待执行的计划，只有当前空间挂载终端、内存监控和快捷键。
+function WorkspaceController({ id, startup, setCounts, ...props }: ViewProps & {
+  id: string; startup: boolean; setCounts: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+}) {
+  const { settings, i18n } = props.shell;
+  const panel = useDevPanel({ startup, defaultShell: settings.defaultShell,
+    notifyOnCrash: settings.notifyOnCrash, messages: i18n.m });
+  const count = Object.values(panel.statuses).filter(s => s === "running" || s === "starting").length;
+  useEffect(() => { setCounts(prev => ({ ...prev, [id]: count })); }, [id, count, setCounts]);
+  return id === props.catalog.active ? <WorkspaceView {...props} panel={panel}/> : null;
+}
+
+function WorkspaceView({ shell, panel, catalog, changed, counts }: ViewProps & { panel: Panel }) {
+  const { preference, setPreference, activeTheme, systemDark, settings, platform, updateSettings, resetSettings, i18n } = shell;
+  const [aggregate, setAggregate] = useState(false);
   const {
     projects,
     groups,
     bindings,
     configPath,
     configError,
+    configRevision,
+    retryStates,
+    applyConfigPayload,
     statuses,
     exitCodes,
     detectedUrls,
+    sessionSnapshots,
     selectedId,
     selectedCommandByProject,
     selectProject,
@@ -128,21 +184,20 @@ function App() {
     reorderGroups,
     reorderBindings,
     exportConfigFile,
-    importConfigFile,
+    previewImportConfig,
+    applyImportConfig,
     exportLogFile,
     openDirectory,
     openInEditor,
     openInExternalTerminal,
     openUrl,
     openConfigFolder,
+    openLogsFolder,
     fetchHistory,
     clearHistory,
-  } = useDevPanel({
-    defaultShell: settings.defaultShell,
-    notifyOnCrash: settings.notifyOnCrash,
-    messages: i18n.m,
-  });
+  } = panel;
 
+  const editRevision = useRef(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [groupManagerOpen, setGroupManagerOpen] = useState(false);
   const [bindingModalOpen, setBindingModalOpen] = useState(false);
@@ -352,8 +407,11 @@ function App() {
       const pin = miniAlwaysOnTopPrefRef.current;
       setAlwaysOnTop(pin);
       alwaysOnTopRef.current = pin;
-      await win.setAlwaysOnTop(pin).catch(() => {});
-    } catch {
+      await win.setAlwaysOnTop(pin).catch((err) => {
+        logFrontendWarn("window", "enterMiniMode setAlwaysOnTop failed", err);
+      });
+    } catch (err) {
+      logFrontendWarn("window", "enterMiniMode failed", err);
       setMiniMode(true);
       miniModeRef.current = true;
     }
@@ -418,7 +476,8 @@ function App() {
         if (snap?.maximized) {
           await win.maximize().catch(() => {});
         }
-      } catch {
+      } catch (err) {
+        logFrontendWarn("window", "exitMiniMode failed", err);
         setLogCollapsed(nextCollapsed);
         logCollapsedRef.current = nextCollapsed;
         setMiniMode(false);
@@ -573,6 +632,7 @@ function App() {
         const openNewProject = () => {
           setEditingProject(null);
           setCloningProject(null);
+          editRevision.current = configRevision;
           setModalOpen(true);
         };
         if (miniModeRef.current) {
@@ -597,6 +657,7 @@ function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    configRevision,
     modalOpen,
     settingsOpen,
     groupManagerOpen,
@@ -720,6 +781,7 @@ function App() {
       >
       <MemoryData>{memoryMonitor => (<TitleBar
         runningCount={runningProjectCount}
+        hasRetries={Object.keys(retryStates).length > 0}
         totalCount={projects.length}
         preference={preference}
         activeTheme={activeTheme}
@@ -737,6 +799,25 @@ function App() {
         onMaximizedChange={setIsMaximized}
       />)}</MemoryData>
 
+      <WorkspaceBar catalog={catalog} changed={changed} counts={counts} aggregate={aggregate}
+        toggle={() => { if (logCollapsed) toggleLogPanel(); setAggregate(!aggregate); }}/>
+      {Object.keys(retryStates).length > 0 && <div className="max-h-24 overflow-y-auto border-b border-[var(--dp-border)] bg-[var(--dp-sidebar)]">
+        {Object.entries(retryStates).map(([key, state]) => {
+          const [id, command] = key.split("::");
+          const t = i18n.m.service;
+          return <div className="flex flex-wrap items-center gap-3 px-4 py-1 text-xs" key={key}>
+            <button className="cursor-pointer font-medium hover:underline" onClick={() => {
+              selectProject(id, command); setAggregate(false);
+            }}>{findSessionLabel(key, projects)}</button>
+            <span role="status">{state.phase === "waiting" ? t.retrying + " · " + state.delay + " ms"
+              : state.phase === "open" ? t.open : t.attempt} · #{state.attempt} · {state.reason}</span>
+            {state.phase !== "attempt" && <>
+              <button className="cursor-pointer text-[var(--dp-info-text)]" onClick={() => void startProject(id, command)}>{t.recover}</button>
+              <button className="cursor-pointer text-[var(--dp-danger-text)]" onClick={() => void stopProject(id, command)}>{t.cancelRetry}</button>
+            </>}
+          </div>;
+        })}
+      </div>}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <MemoryData>{memoryMonitor => (<Sidebar
           width={sidebarWidth}
@@ -768,10 +849,12 @@ function App() {
           onOpenGroupManager={() => setGroupManagerOpen(true)}
           onAddBinding={() => {
             setEditingBinding(null);
+            editRevision.current = configRevision;
             setBindingModalOpen(true);
           }}
           onEditBinding={(binding) => {
             setEditingBinding(binding);
+            editRevision.current = configRevision;
             setBindingModalOpen(true);
           }}
           onDeleteBinding={deleteBinding}
@@ -779,16 +862,19 @@ function App() {
           onAdd={() => {
             setEditingProject(null);
             setCloningProject(null);
+            editRevision.current = configRevision;
             setModalOpen(true);
           }}
           onEdit={(project) => {
             setEditingProject(project);
             setCloningProject(null);
+            editRevision.current = configRevision;
             setModalOpen(true);
           }}
           onDuplicate={(project) => {
             setEditingProject(null);
             setCloningProject(project);
+            editRevision.current = configRevision;
             setModalOpen(true);
           }}
           onDelete={deleteProject}
@@ -835,6 +921,10 @@ function App() {
               : "flex min-w-0 flex-1 overflow-hidden"
           }
         >
+          {aggregate && <AggregateLogs projects={projects} initial={selectedId && makeSessionKey(selectedId, selectedCommandId)}
+            visible={windowVisible && !logCollapsed && !miniMode} subscribeOutput={subscribeOutput} fetchHistory={fetchHistory}
+            open={(id, cmd) => { selectProject(id, cmd); setAggregate(false); }}/>}
+          <div className={aggregate ? "hidden" : "flex min-w-0 flex-1"}>
           <MemoryData>{memoryMonitor => (<TerminalView
             projects={projects}
             selectedProject={selectedProject}
@@ -842,6 +932,7 @@ function App() {
             statuses={statuses}
             exitCodes={exitCodes}
             detectedUrls={detectedUrls}
+            sessionSnapshots={sessionSnapshots}
             sessionMemoryMap={memoryMonitor.sessionMemoryMap}
             sessionHistoryMap={memoryMonitor.sessionHistory}
             sessionPeakMap={memoryMonitor.sessionPeaks}
@@ -851,7 +942,7 @@ function App() {
             terminalTheme={effectiveTerminalTheme}
             settings={settings}
             platform={platform}
-            isVisible={windowVisible && !logCollapsed && !miniMode}
+            isVisible={windowVisible && !logCollapsed && !miniMode && !aggregate}
             searchTrigger={terminalSearchTrigger}
             onCollapseLog={toggleLogPanel}
             onOpenMemoryMonitor={() => setMemoryMonitorOpen(true)}
@@ -876,6 +967,7 @@ function App() {
             onClearHistory={clearHistory}
             onNotify={pushToast}
           />)}</MemoryData>
+          </div>
         </div>
       </div>
       </div>
@@ -892,7 +984,7 @@ function App() {
           setModalOpen(false);
           setCloningProject(null);
         }}
-        onSave={saveProject}
+        onSave={(project, previousId) => saveProject(project, previousId, editRevision.current)}
       />
 
       <GroupManagerModal
@@ -913,7 +1005,7 @@ function App() {
         projects={projects}
         groups={groups}
         onClose={() => setBindingModalOpen(false)}
-        onSave={saveBinding}
+        onSave={binding => saveBinding(binding, editRevision.current)}
       />
 
       <SettingsModal
@@ -933,8 +1025,12 @@ function App() {
         configPath={configPath}
         configError={configError}
         onOpenConfigFolder={openConfigFolder}
+        onOpenLogsFolder={() => void openLogsFolder()}
         onExportConfig={exportConfigFile}
-        onImportConfig={importConfigFile}
+        configRevision={configRevision}
+        onRecovered={applyConfigPayload}
+        onPreviewImportConfig={previewImportConfig}
+        onApplyImportConfig={applyImportConfig}
         onOpenUrl={openUrl}
       />
 

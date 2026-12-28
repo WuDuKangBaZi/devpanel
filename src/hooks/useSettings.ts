@@ -4,6 +4,7 @@ import {
   sanitizeLanguagePreference,
   type LanguagePreference,
 } from "../i18n";
+import { logFrontendWarn } from "../utils/logger";
 import {
   detectInitialPlatform,
   getDefaultShellForPlatform,
@@ -130,11 +131,17 @@ export function useSettings() {
           setPlatform(os);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        logFrontendWarn("settings", "get_platform failed", err);
+      });
   }, []);
 
   useEffect(() => {
-    invoke("set_close_to_tray", { enabled: settings.closeToTray }).catch(() => {});
+    invoke("set_close_to_tray", { enabled: settings.closeToTray }).catch(
+      (err) => {
+        logFrontendWarn("settings", "set_close_to_tray failed", err);
+      }
+    );
   }, [settings.closeToTray]);
 
   useEffect(() => {

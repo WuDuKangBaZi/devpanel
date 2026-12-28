@@ -1,10 +1,15 @@
 export class LaunchQueue {
+  private executing = new Set<string>();
   private pending = new Map<string, AbortController>();
 
   cancel(matches: (key: string) => boolean = () => true) {
     for (const [key, controller] of this.pending) {
       if (matches(key)) controller.abort();
     }
+  }
+
+  cancelWaiting(matches: (key: string) => boolean) {
+    this.cancel(key => !this.executing.has(key) && matches(key));
   }
 
   async run<T extends { sessionKey: string }>(
@@ -45,6 +50,7 @@ export class LaunchQueue {
           counts.skipped++;
           return;
         }
+        this.executing.add(key);
         await start(target, signal);
         if (signal.aborted) counts.skipped++;
         else counts.started++;
@@ -52,6 +58,7 @@ export class LaunchQueue {
         if (signal.aborted) counts.skipped++;
         else counts.failed++;
       } finally {
+        this.executing.delete(key);
         this.pending.delete(key);
       }
     };

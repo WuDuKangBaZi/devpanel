@@ -4,6 +4,7 @@ import type {
   ProjectConfig,
   ProjectStatus,
   RunMode,
+  SessionConfigSnapshot,
 } from "../types/project";
 
 export function isActiveStatus(status: ProjectStatus): boolean {
@@ -248,5 +249,34 @@ export function resolveProjectOpenUrl(
   }
 
   return resolveSessionOpenUrl(project.url, detectedUrls?.[project.id]);
+}
+
+export function hasSessionConfigDrifted(
+  runningSnapshot: SessionConfigSnapshot | undefined | null,
+  current: SessionConfigSnapshot
+): boolean {
+  if (!runningSnapshot) return false;
+  if (runningSnapshot.command !== current.command) return true;
+  if (runningSnapshot.cwd !== current.cwd) return true;
+  if ((runningSnapshot.shell ?? "").trim() !== (current.shell ?? "").trim()) {
+    return true;
+  }
+  if (runningSnapshot.mode !== current.mode) return true;
+  if (JSON.stringify(runningSnapshot.health ?? null) !== JSON.stringify(current.health ?? null)) return true;
+
+  const prevEnv = runningSnapshot.env ?? {};
+  const nextEnv = current.env ?? {};
+  const prevKeys = Object.keys(prevEnv);
+  const nextKeys = Object.keys(nextEnv);
+  if (prevKeys.length !== nextKeys.length) return true;
+  for (const key of prevKeys) {
+    if (
+      !Object.prototype.hasOwnProperty.call(nextEnv, key) ||
+      prevEnv[key] !== nextEnv[key]
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 

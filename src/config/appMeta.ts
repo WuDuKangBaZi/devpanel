@@ -3,7 +3,7 @@
  */
 export const APP_META = {
   name: "DevPanel",
-  version: "0.2.1",
+  version: "0.3.0",
   tagline: "本地多项目与多命令终端编排面板",
   taglineEn: "Local Multi-Project & Multi-Command PTY Orchestrator",
   author: "Felix Yu",

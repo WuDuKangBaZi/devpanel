@@ -237,6 +237,11 @@ fn build_snapshot_from_raw(
     }
 }
 
+#[cfg(windows)]
+pub fn process_name(pid: u32) -> Option<String> {
+    win_impl::collect_process_table().into_iter().find(|p| p.pid == pid).map(|p| p.name)
+}
+
 pub fn collect_memory_snapshot(
     active_sessions: &[ActiveSessionProcessInfo],
     include_top_processes: bool,
@@ -345,7 +350,7 @@ mod win_impl {
         String::from_utf16_lossy(&slice[..len])
     }
 
-    fn collect_process_table() -> Vec<RawProcess> {
+    pub(super) fn collect_process_table() -> Vec<RawProcess> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return Vec::new();

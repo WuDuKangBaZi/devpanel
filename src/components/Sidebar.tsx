@@ -18,6 +18,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { useWorkspace } from "../hooks/useWorkspace";
 import { useI18n } from "../i18n";
 import type {
   LaunchBinding,
@@ -193,6 +194,7 @@ export function Sidebar({
   onDelete,
   onReorderProjects,
 }: SidebarProps) {
+  const { scope } = useWorkspace();
   const { m } = useI18n();
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmDeleteBindingId, setConfirmDeleteBindingId] = useState<
@@ -202,12 +204,12 @@ export function Sidebar({
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
-  >(() => readBoolRecord(COLLAPSED_PROJECTS_KEY));
+  >(() => readBoolRecord(scope(COLLAPSED_PROJECTS_KEY)));
   const [collapsedGroups, setCollapsedGroups] = useState<
     Record<string, boolean>
-  >(() => readBoolRecord(COLLAPSED_GROUPS_KEY));
+  >(() => readBoolRecord(scope(COLLAPSED_GROUPS_KEY)));
   const [bindingsCollapsed, setBindingsCollapsed] = useState(() =>
-    readBoolFlag(BINDINGS_COLLAPSED_KEY, false)
+    readBoolFlag(scope(BINDINGS_COLLAPSED_KEY), false)
   );
   const [draggingProjectId, setDraggingProjectId] = useState<string | null>(
     null
@@ -227,7 +229,7 @@ export function Sidebar({
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        COLLAPSED_PROJECTS_KEY,
+        scope(COLLAPSED_PROJECTS_KEY),
         JSON.stringify(collapsedProjects)
       );
     } catch {
@@ -238,7 +240,7 @@ export function Sidebar({
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        COLLAPSED_GROUPS_KEY,
+        scope(COLLAPSED_GROUPS_KEY),
         JSON.stringify(collapsedGroups)
       );
     } catch {
@@ -249,7 +251,7 @@ export function Sidebar({
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        BINDINGS_COLLAPSED_KEY,
+        scope(BINDINGS_COLLAPSED_KEY),
         String(bindingsCollapsed)
       );
     } catch {

@@ -7,6 +7,26 @@ export type ProjectStatus =
 
 export type RunMode = "service" | "launcher";
 
+export interface RetryPolicy { limit: number; delayMs: number }
+
+export interface HealthCheck {
+  tcp?: number;
+  http?: number;
+  path?: string;
+  status?: number;
+  contains?: string;
+  keyword?: string;
+  timeoutMs: number;
+  intervalMs: number;
+}
+
+export interface Readiness {
+  health?: HealthCheck | null;
+  run: number;
+  phase: "waiting" | "ready" | "timeout";
+  reason?: string;
+}
+
 export interface ProjectCommand {
   id: string;
   name: string;
@@ -17,6 +37,8 @@ export interface ProjectCommand {
   env?: Record<string, string>;
   autoStart?: boolean;
   mode?: RunMode;
+  health?: HealthCheck;
+  retry?: RetryPolicy;
 }
 
 export interface ProjectConfig {
@@ -31,6 +53,8 @@ export interface ProjectConfig {
   env?: Record<string, string>;
   autoStart?: boolean;
   mode?: RunMode;
+  health?: HealthCheck;
+  retry?: RetryPolicy;
 }
 
 export interface CommandOption {
@@ -66,12 +90,33 @@ export interface LaunchBinding {
   name: string;
   description?: string;
   targets: BindingTarget[];
+  dependencies?: Record<string, string[]>;
+  continueIndependent?: boolean;
+  waitMs?: number;
   sequential?: boolean;
   delayMs?: number;
   autoStart?: boolean;
 }
 
+export interface ImportOptions {
+  choices: Record<string, "overwrite" | "skip" | "copy">;
+  replaceEnv: boolean;
+  revision?: number;
+}
+
+export interface ImportPlan {
+  revision: number;
+  conflicts: string[];
+  added: string[];
+  overwritten: string[];
+  copies: Record<string, string>;
+  bindingConflicts: string[];
+  autoKeys: string[];
+  unresolved: string[];
+}
+
 export interface ConfigPayload {
+  revision: number;
   projects: ProjectConfig[];
   groups: string[];
   bindings: LaunchBinding[];
@@ -79,21 +124,56 @@ export interface ConfigPayload {
   error?: string | null;
 }
 
+export interface ImportPreviewItem {
+  projectId: string;
+  projectName: string;
+  commandId?: string | null;
+  commandName?: string | null;
+  command: string;
+  cwd: string;
+  autoStart: boolean;
+  envCount: number;
+}
+
+export interface ImportPreview {
+  filePath: string;
+  rawJson: string;
+  projectCount: number;
+  groupCount: number;
+  bindingCount: number;
+  autoStartCount: number;
+  envVarCount: number;
+  items: ImportPreviewItem[];
+}
+
 export interface PtyOutputEvent {
+  at: number;
   id: string;
   data: string;
   seq: number;
 }
 
 export interface PtyHistoryPayload {
+  marks?: [number, number][];
   data: string;
   seq: number;
+}
+
+export interface SessionConfigSnapshot {
+  run?: number;
+  health?: HealthCheck | null;
+  command: string;
+  cwd: string;
+  shell?: string | null;
+  env: Record<string, string>;
+  mode: RunMode;
 }
 
 export interface PtyStatusEvent {
   id: string;
   status: ProjectStatus;
   exitCode?: number | null;
+  configSnapshot?: SessionConfigSnapshot | null;
 }
 
 export interface PtyUrlEvent {

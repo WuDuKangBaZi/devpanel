@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { LaunchBinding, ProjectConfig } from "../types/project.ts";
+import type {
+  LaunchBinding,
+  ProjectConfig,
+  SessionConfigSnapshot,
+} from "../types/project.ts";
 import {
   getBindingAggregateStatus,
   getProjectAggregateStatus,
+  hasSessionConfigDrifted,
   isActiveStatus,
   isStartableStatus,
   makeSessionKey,
@@ -238,6 +243,56 @@ describe("projectCommands helpers", () => {
         "mono::web": "http://127.0.0.1:5174",
       }),
       "http://127.0.0.1:5174"
+    );
+  });
+
+  it("detects session config drift across command, cwd, shell, mode, and env", () => {
+    const base: SessionConfigSnapshot = {
+      command: "npm run dev",
+      cwd: "D:/repo",
+      shell: "powershell.exe",
+      env: { PORT: "3000", NODE_ENV: "development" },
+      mode: "service",
+    };
+
+    assert.equal(hasSessionConfigDrifted(undefined, base), false);
+    assert.equal(
+      hasSessionConfigDrifted(base, {
+        ...base,
+        shell: " powershell.exe ",
+        env: { NODE_ENV: "development", PORT: "3000" },
+      }),
+      false
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, { ...base, command: "npm run preview" }),
+      true
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, { ...base, cwd: "D:/repo/web" }),
+      true
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, { ...base, shell: "pwsh.exe" }),
+      true
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, { ...base, mode: "launcher" }),
+      true
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, {
+        ...base,
+        env: { PORT: "3001", NODE_ENV: "development" },
+      }),
+      true
+    );
+    assert.equal(
+      hasSessionConfigDrifted(base, {
+        ...base,
+        env: { PORT: "3000" },
+      }),
+      true
     );
   });
 });

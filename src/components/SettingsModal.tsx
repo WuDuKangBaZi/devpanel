@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import type { ITheme } from "@xterm/xterm";
 import {
+  AlertTriangle,
   Bug,
   Check,
   Copy,
@@ -25,6 +26,8 @@ import {
 import { APP_META } from "../config/appMeta";
 import type { AppSettings, CursorStyle } from "../hooks/useSettings";
 import { useI18n, type LanguagePreference } from "../i18n";
+import { useWorkspace } from "../hooks/useWorkspace";
+import type { ConfigPayload, ImportOptions, ImportPlan, ImportPreview } from "../types/project";
 import {
   getThemeDisplayDescription,
   getThemeDisplayName,
@@ -58,9 +61,18 @@ interface SettingsModalProps {
   onResetSettings: () => void;
   configPath: string;
   configError: string | null;
+  configRevision: number;
+  onRecovered: (payload: ConfigPayload) => void;
   onOpenConfigFolder: () => void;
-  onExportConfig: () => Promise<void>;
-  onImportConfig: (replace: boolean) => Promise<void>;
+  onOpenLogsFolder: () => void;
+  onExportConfig: (includeEnv: boolean) => Promise<void>;
+  onPreviewImportConfig: (replace: boolean) => Promise<ImportPreview | null>;
+  onApplyImportConfig: (
+    rawJson: string,
+    replace: boolean,
+    stripAutoStart: boolean,
+    options: ImportOptions
+  ) => Promise<boolean>;
   onOpenUrl: (url: string) => void;
 }
 
@@ -95,16 +107,85 @@ export function SettingsModal({
   onResetSettings,
   configPath,
   configError,
+  configRevision,
+  onRecovered,
   onOpenConfigFolder,
+  onOpenLogsFolder,
   onExportConfig,
-  onImportConfig,
+  onPreviewImportConfig,
+  onApplyImportConfig,
   onOpenUrl,
 }: SettingsModalProps) {
+  const { invoke } = useWorkspace();
   const { m, locale } = useI18n();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const [appVersion, setAppVersion] = useState<string>(APP_META.version);
   const [copiedEmail, setCopiedEmail] = useState(false);
+  const [history, setHistory] = useState<string[]>([]);
+  const [backup, setBackup] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [recoveryError, setRecoveryError] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const [options, setOptions] = useState<ImportOptions>({ choices: {}, replaceEnv: false });
+  const [plan, setPlan] = useState<ImportPlan | null>(null);
+  const [planError, setPlanError] = useState("");
+  const labels = m.settings.general;
+  const [exportIncludeEnv, setExportIncludeEnv] = useState(false);
+  const [pendingImport, setPendingImport] = useState<{
+    preview: ImportPreview;
+    replace: boolean;
+  } | null>(null);
+  const [stripAutoStartOnImport, setStripAutoStartOnImport] = useState(true);
+  const [applyingImport, setApplyingImport] = useState(false);
+
+  useEffect(() => {
+    setConfirming(false);
+    if (!isOpen) return;
+    let active = true;
+    setRecoveryError("");
+    invoke<string[]>("list_config_history").then((items) => {
+      if (!active) return;
+      setHistory(items);
+      setBackup(items[0] ?? "");
+    }).catch((err) => { if (active) setRecoveryError(String(err)); });
+    return () => { active = false; };
+  }, [isOpen, configRevision]);
+
+  const recover = async (name: string | null) => {
+    setRecovering(true);
+    setRecoveryError("");
+    try {
+      onRecovered(await invoke<ConfigPayload>("recover_config", {
+        backup: name, revision: configRevision,
+      }));
+      setPendingImport(null);
+    } catch (err) {
+      setRecoveryError(String(err));
+    } finally {
+      setConfirming(false);
+      setRecovering(false);
+    }
+  };
+
+  useEffect(() => {
+    setPlan(null);
+    setPlanError("");
+    if (!pendingImport) return;
+    let active = true;
+    invoke<ImportPlan>("plan_import_config", {
+      rawJson: pendingImport.preview.rawJson, replace: pendingImport.replace, options,
+    }).then((result) => { if (active) setPlan(result); })
+      .catch((err) => { if (active) setPlanError(String(err)); });
+    return () => { active = false; };
+  }, [pendingImport, options, configRevision]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setPendingImport(null);
+      setApplyingImport(false);
+    }
+  }, [isOpen]);
 
   useEffect(() => {
     getVersion()
@@ -177,6 +258,33 @@ export function SettingsModal({
       window.setTimeout(() => setCopiedEmail(false), 1800);
     } catch {
       // Ignore clipboard failure
+    }
+  };
+
+  const handleStartImport = async (replace: boolean) => {
+    const preview = await onPreviewImportConfig(replace);
+    if (!preview) return;
+    setPlan(null);
+    setOptions({ choices: {}, replaceEnv: false });
+    setStripAutoStartOnImport(true);
+    setPendingImport({ preview, replace });
+  };
+
+  const handleConfirmImport = async () => {
+    if (!pendingImport || !plan || applyingImport) return;
+    setApplyingImport(true);
+    try {
+      const ok = await onApplyImportConfig(
+        pendingImport.preview.rawJson,
+        pendingImport.replace,
+        stripAutoStartOnImport,
+        { ...options, revision: plan.revision }
+      );
+      if (ok) {
+        setPendingImport(null);
+      }
+    } finally {
+      setApplyingImport(false);
     }
   };
 
@@ -862,7 +970,15 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onExportConfig()}
+                      onClick={onOpenLogsFolder}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--dp-border)] bg-[var(--dp-bg)] px-3 py-1.5 text-xs font-medium text-[var(--dp-fg)] transition-colors hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      {m.settings.general.openLogsFolder}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onExportConfig(exportIncludeEnv)}
                       className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--dp-border)] bg-[var(--dp-bg)] px-3 py-1.5 text-xs font-medium text-[var(--dp-fg)] transition-colors hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -870,7 +986,7 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onImportConfig(false)}
+                      disabled={!!configError || applyingImport} onClick={() => void handleStartImport(false)}
                       className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] px-3 py-1.5 text-xs font-medium text-[var(--dp-info-text)] transition-colors hover:opacity-90 ${FOCUS_RING}`}
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
@@ -878,13 +994,187 @@ export function SettingsModal({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onImportConfig(true)}
+                      disabled={!!configError || applyingImport} onClick={() => void handleStartImport(true)}
                       className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] px-3 py-1.5 text-xs font-medium text-[var(--dp-warning-text)] transition-colors hover:opacity-90 ${FOCUS_RING}`}
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       {m.settings.general.replaceImport}
                     </button>
                   </div>
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--dp-fg-muted)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={exportIncludeEnv}
+                      onChange={(e) => setExportIncludeEnv(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-[var(--dp-accent)]"
+                    />
+                    <span>{m.settings.general.exportIncludeEnv}</span>
+                  </label>
+                  <div className="space-y-2 rounded-md border border-[var(--dp-border)] p-2 text-xs">
+                    {configError && <p role="alert" className="text-[var(--dp-warning-text)]">{labels.locked} {configError}</p>}
+                    <p>{labels.historyTitle}</p>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button type="button" disabled={recovering} className="underline" onClick={() => void recover(null)}>{labels.reload}</button>
+                      {history.length > 0 && <>
+                        <select aria-label={labels.historyTitle} className="bg-[var(--dp-surface)]" value={backup} onChange={(e) => { setBackup(e.target.value); setConfirming(false); }}>
+                          {history.map((name, index) => <option key={name} value={name}>#{index + 1} · {new Date(Number(name.slice(0, 14))).toLocaleString(locale)}</option>)}
+                        </select>
+                        <button type="button" disabled={recovering} className="underline" onClick={() => setConfirming(true)}>{labels.restore}</button>
+                      </>}
+                    </div>
+                    {confirming && <div className="flex flex-wrap items-center gap-3 text-[var(--dp-warning-text)]">
+                      {labels.confirmRestore}
+                      <button type="button" className="underline" disabled={recovering} onClick={() => void recover(backup)}>{labels.restore}</button>
+                      <button type="button" onClick={() => setConfirming(false)}>{m.common.cancel}</button>
+                    </div>}
+                    {recoveryError && <p role="alert">{recoveryError}</p>}
+                  </div>
+                  {pendingImport && (
+                    <div className="space-y-2.5 rounded-lg border border-[var(--dp-warning-border)] bg-[var(--dp-bg)] p-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--dp-fg)]">
+                            <AlertTriangle
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--dp-warning)]"
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {m.settings.general.importPreviewTitle(
+                                pendingImport.replace
+                              )}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
+                            {pendingImport.preview.filePath}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-[var(--dp-fg-secondary)]">
+                            <span>
+                              {m.settings.general.importPreviewStats(
+                                pendingImport.preview.projectCount,
+                                pendingImport.preview.items.length,
+                                pendingImport.preview.groupCount,
+                                pendingImport.preview.bindingCount
+                              )}
+                            </span>
+                            {pendingImport.preview.envVarCount > 0 && (
+                              <span className="rounded border border-[var(--dp-border)] bg-[var(--dp-surface)] px-1.5 py-0.5 text-[10px]">
+                                {m.settings.general.importEnvNotice(
+                                  pendingImport.preview.envVarCount
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPendingImport(null)}
+                          aria-label={m.common.cancel}
+                          className={`cursor-pointer rounded p-1 text-[var(--dp-fg-muted)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] ${FOCUS_RING}`}
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      {planError && <p role="alert">{planError}</p>}
+                      {plan && <div className="space-y-2 break-all text-xs">
+                        <p>{labels.added} {plan.added.length} · {plan.added.join(", ")}</p>
+                        <p>{labels.overwrite} {plan.overwritten.length} · {plan.overwritten.join(", ")}</p>
+                        {plan.bindingConflicts.length > 0 && <p>{labels.bindingConflicts} · {plan.bindingConflicts.join(", ")}</p>}
+                        {plan.unresolved.length > 0 && <p role="alert">{labels.unresolved} · {plan.unresolved.join(", ")}</p>}
+                        {!pendingImport.replace && plan.conflicts.length > 0 && <>
+                          <p>{labels.conflicts}</p>
+                          {plan.conflicts.map(id => <label key={id} className="flex items-center justify-between gap-2">
+                            {id}{Object.prototype.hasOwnProperty.call(plan.copies, id) ? ` → ${plan.copies[id]}` : ""}
+                            <select className="bg-[var(--dp-surface)]" value={Object.prototype.hasOwnProperty.call(options.choices, id) ? options.choices[id] : "overwrite"}
+                              onChange={(e) => {
+                                const choice = e.target.value as ImportOptions["choices"][string];
+                                setOptions(prev => ({ ...prev, choices: { ...prev.choices, [id]: choice } }));
+                              }}>
+                              <option value="overwrite">{labels.overwrite}</option>
+                              <option value="skip">{labels.skip}</option>
+                              <option value="copy">{labels.copy}</option>
+                            </select>
+                          </label>)}
+                          <label className="flex items-center gap-2"><input type="checkbox" checked={options.replaceEnv}
+                            onChange={(e) => setOptions({ ...options, replaceEnv: e.target.checked })} />{labels.replaceEnv}</label>
+                        </>}
+                      </div>}
+                      {plan && plan.autoKeys.length > 0 && (
+                        <div className="rounded-md border border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--dp-warning-text)]">
+                          {m.settings.general.importAutoStartWarning(
+                            plan.autoKeys.length
+                          )} · {plan.autoKeys.join(", ")}
+                        </div>
+                      )}
+                      <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-[var(--dp-border)] bg-[var(--dp-surface)] p-2">
+                        {pendingImport.preview.items.length === 0 ? (
+                          <div className="text-[11px] text-[var(--dp-fg-muted)]">
+                            {m.settings.general.importEmptyItems}
+                          </div>
+                        ) : (
+                          pendingImport.preview.items.map((item, idx) => (
+                            <div
+                              key={`${item.projectId}-${item.commandId ?? "main"}-${idx}`}
+                              className="flex flex-col gap-0.5 border-b border-[var(--dp-border)]/60 pb-1 last:border-b-0 last:pb-0"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="truncate font-medium text-[var(--dp-fg)]">
+                                  {item.projectName}
+                                  {item.commandName
+                                    ? ` · ${item.commandName}`
+                                    : ""}
+                                </span>
+                                {plan?.autoKeys.includes([Object.prototype.hasOwnProperty.call(plan.copies, item.projectId) ? plan.copies[item.projectId] : item.projectId, item.commandId].filter(Boolean).join("::")) && (
+                                  <span className="shrink-0 rounded border border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] px-1.5 py-px text-[10px] font-medium text-[var(--dp-warning-text)]">
+                                    {m.settings.general.importAutoStartBadge}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate font-mono-dev text-[10px] text-[var(--dp-accent-text)]">
+                                {item.command}
+                              </div>
+                              <div className="truncate font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
+                                {item.cwd}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--dp-fg-secondary)] select-none">
+                        <input
+                          type="checkbox"
+                          checked={stripAutoStartOnImport}
+                          onChange={(e) =>
+                            setStripAutoStartOnImport(e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 accent-[var(--dp-accent)]"
+                        />
+                        <span>{m.settings.general.importStripAutoStartLabel}</span>
+                      </label>
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPendingImport(null)}
+                          className={`cursor-pointer rounded-md border border-[var(--dp-border)] bg-[var(--dp-surface)] px-3 py-1.5 text-xs font-medium text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
+                        >
+                          {m.common.cancel}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={applyingImport || !plan || plan.revision !== configRevision || recovering}
+                          onClick={() => void handleConfirmImport()}
+                          className={`cursor-pointer rounded-md px-3 py-1.5 text-xs font-medium text-white transition-opacity disabled:opacity-60 ${
+                            pendingImport.replace
+                              ? "bg-[var(--dp-warning)]"
+                              : "bg-[var(--dp-info)]"
+                          } ${FOCUS_RING}`}
+                        >
+                          {m.settings.general.importConfirmApply(
+                            pendingImport.replace
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Shortcuts Cheat Sheet */}

@@ -7,17 +7,13 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { Terminal, type ITheme } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
-import { WebLinksAddon } from "@xterm/addon-web-links";
+import type { ITheme } from "@xterm/xterm";
+import type { SearchAddon } from "@xterm/addon-search";
 import {
-  CaseSensitive,
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
-  ClipboardPaste,
   Code2,
   Copy,
   Download,
@@ -27,22 +23,20 @@ import {
   MemoryStick,
   PanelRightClose,
   Play,
-  Regex,
   RotateCw,
   Search,
   Square,
   Terminal as TerminalIcon,
   TerminalSquare,
-  TextSelect,
-  X,
 } from "lucide-react";
 import { recentTerminals } from "../utils/terminalStream";
 import type { OutputChunk } from "../hooks/useDevPanel";
-import type { AppSettings, CursorStyle } from "../hooks/useSettings";
+import type { AppSettings } from "../hooks/useSettings";
 import { useI18n } from "../i18n";
 import type {
   ProjectConfig,
   ProjectStatus,
+  SessionConfigSnapshot,
   SessionMemoryInfo,
   TerminalSize,
 } from "../types/project";
@@ -61,6 +55,7 @@ import {
 import {
   countRunningCommands,
   getProjectSessionKeys,
+  hasSessionConfigDrifted,
   isActiveStatus,
   isMultiCommandProject,
   isStartableStatus,
@@ -69,6 +64,18 @@ import {
   resolveRunMode,
   resolveSessionOpenUrl,
 } from "../utils/projectCommands";
+import {
+  ProjectTerminalPane,
+  SEARCH_DECORATIONS,
+} from "./terminal/ProjectTerminalPane";
+import {
+  copyTextToClipboard,
+  StatusBadge,
+  TERMINAL_FOCUS_RING,
+} from "./terminal/StatusBadge";
+import { ServiceTools } from "./ServiceTools";
+import { TerminalMemoryDetails } from "./terminal/TerminalMemoryDetails";
+import { TerminalSearchBar } from "./terminal/TerminalSearchBar";
 
 interface TerminalViewProps {
   projects: ProjectConfig[];
@@ -77,6 +84,7 @@ interface TerminalViewProps {
   statuses: Record<string, ProjectStatus>;
   exitCodes: Record<string, number | null>;
   detectedUrls: Record<string, string>;
+  sessionSnapshots?: Record<string, SessionConfigSnapshot>;
   sessionMemoryMap?: Record<string, SessionMemoryInfo>;
   sessionHistoryMap?: Record<string, number[]>;
   sessionPeakMap?: Record<string, number>;
@@ -89,7 +97,7 @@ interface TerminalViewProps {
   onCollapseLog: () => void;
   onOpenMemoryMonitor?: () => void;
   subscribeOutput: (id: string, cb: (chunk: OutputChunk) => void) => () => void;
-  fetchHistory: (id: string) => Promise<OutputChunk>;
+  fetchHistory: (id: string, since: number) => Promise<OutputChunk>;
   reportTerminalSize: (id: string, size: TerminalSize) => void;
   onSelectCommand: (id: string, commandId: string) => void;
   onStart: (id: string, commandId?: string | null) => void;
@@ -102,732 +110,11 @@ interface TerminalViewProps {
   onOpenInExternalTerminal: (cwd: string, shell?: string) => void;
   onOpenUrl: (url: string) => void;
   onExportLog: (defaultName: string, content: string) => void;
-  onClearHistory: (id: string) => void;
+  onClearHistory: (id: string) => Promise<number>;
   onNotify?: (message: string, type?: "info" | "success" | "error") => void;
 }
 
-interface ProjectTerminalPaneProps {
-  sessionKey: string;
-  isActive: boolean;
-  terminalTheme: ITheme;
-  fontSize: number;
-  lineHeight: number;
-  cursorStyle: CursorStyle;
-  cursorBlink: boolean;
-  scrollback: number;
-  subscribeOutput: (id: string, cb: (chunk: OutputChunk) => void) => () => void;
-  fetchHistory: (id: string) => Promise<OutputChunk>;
-  reportTerminalSize: (id: string, size: TerminalSize) => void;
-  onSizeMeasured: (id: string, size: TerminalSize) => void;
-  registerClearHandler: (id: string, fn: (() => void) | null) => void;
-  registerSearchAddon: (id: string, addon: SearchAddon | null) => void;
-  registerExportHandler: (id: string, fn: (() => string) | null) => void;
-  registerFocusHandler: (id: string, fn: (() => void) | null) => void;
-  onOpenSearch: () => void;
-  onOpenUrl: (url: string) => void;
-  onClearSession: (id: string) => void;
-  onExportCurrent: () => void;
-  onNotify?: (message: string, type?: "info" | "success" | "error") => void;
-}
-
-interface TerminalContextMenuState {
-  x: number;
-  y: number;
-  hasSelection: boolean;
-}
-
-
-const SEARCH_DECORATIONS = {
-  matchBackground: "#475569",
-  matchOverviewRuler: "#64748b",
-  activeMatchBackground: "#0284c7",
-  activeMatchColorOverviewRuler: "#38bdf8",
-};
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback
-  }
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "-9999px";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
-const FOCUS_RING =
-  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--dp-ring)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--dp-sidebar)]";
-
-function ProjectTerminalPane({
-  sessionKey,
-  isActive,
-  terminalTheme,
-  fontSize,
-  lineHeight,
-  cursorStyle,
-  cursorBlink,
-  scrollback,
-  subscribeOutput,
-  fetchHistory,
-  reportTerminalSize,
-  onSizeMeasured,
-  registerClearHandler,
-  registerSearchAddon,
-  registerExportHandler,
-  registerFocusHandler,
-  onOpenSearch,
-  onOpenUrl,
-  onClearSession,
-  onExportCurrent,
-  onNotify,
-}: ProjectTerminalPaneProps) {
-  const { m } = useI18n();
-  const mRef = useRef(m);
-  mRef.current = m;
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const fitAddonRef = useRef<FitAddon | null>(null);
-  const needsRefreshRef = useRef(false);
-  const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
-  const onClearSessionRef = useRef(onClearSession);
-  onClearSessionRef.current = onClearSession;
-  const onOpenSearchRef = useRef(onOpenSearch);
-  onOpenSearchRef.current = onOpenSearch;
-  const onOpenUrlRef = useRef(onOpenUrl);
-  onOpenUrlRef.current = onOpenUrl;
-  const onExportCurrentRef = useRef(onExportCurrent);
-  onExportCurrentRef.current = onExportCurrent;
-  const onNotifyRef = useRef(onNotify);
-  onNotifyRef.current = onNotify;
-  const [contextMenu, setContextMenu] =
-    useState<TerminalContextMenuState | null>(null);
-
-  const initialOptionsRef = useRef({
-    theme: terminalTheme,
-    fontSize,
-    lineHeight,
-    cursorStyle,
-    cursorBlink,
-    scrollback,
-  });
-  initialOptionsRef.current = {
-    theme: terminalTheme,
-    fontSize,
-    lineHeight,
-    cursorStyle,
-    cursorBlink,
-    scrollback,
-  };
-
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    const init = initialOptionsRef.current;
-    const term = new Terminal({
-      cursorBlink: init.cursorBlink,
-      cursorStyle: init.cursorStyle,
-      fontSize: init.fontSize,
-      lineHeight: init.lineHeight,
-      fontFamily:
-        "'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace",
-      scrollback: init.scrollback,
-      theme: init.theme,
-      allowProposedApi: true,
-    });
-
-    const fitAddon = new FitAddon();
-    const searchAddon = new SearchAddon();
-    const webLinksAddon = new WebLinksAddon((event, uri) => {
-      if (event.ctrlKey || event.metaKey) {
-        onOpenUrlRef.current(uri);
-      }
-    });
-    term.loadAddon(fitAddon);
-    term.loadAddon(searchAddon);
-    term.loadAddon(webLinksAddon);
-    term.open(container);
-
-    const viewport = container.querySelector(
-      ".xterm-viewport"
-    ) as HTMLElement | null;
-    if (viewport && init.theme.background) {
-      viewport.style.backgroundColor = init.theme.background;
-    }
-
-    termRef.current = term;
-    fitAddonRef.current = fitAddon;
-    registerSearchAddon(sessionKey, searchAddon);
-    registerFocusHandler(sessionKey, () => term.focus());
-    registerExportHandler(sessionKey, () => {
-      const buf = term.buffer.active;
-      const lines: string[] = [];
-      for (let i = 0; i < buf.length; i += 1) {
-        lines.push(buf.getLine(i)?.translateToString(true) ?? "");
-      }
-      while (lines.length > 0 && lines[lines.length - 1] === "") {
-        lines.pop();
-      }
-      return lines.join("\n");
-    });
-
-    const copySelection = (): boolean => {
-      if (!term.hasSelection()) return false;
-      const selected = term.getSelection();
-      if (!selected) return false;
-      term.clearSelection();
-      void copyTextToClipboard(selected).then((ok) => {
-        onNotifyRef.current?.(
-          ok ? mRef.current.terminal.copiedSelection : mRef.current.terminal.copyFailed,
-          ok ? "success" : "error"
-        );
-        term.focus();
-      });
-      return true;
-    };
-
-    const pasteFromClipboard = async () => {
-      try {
-        if (!navigator.clipboard?.readText) {
-          onNotifyRef.current?.(
-            mRef.current.terminal.clipboardReadUnsupported,
-            "error"
-          );
-          return;
-        }
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          term.paste(text);
-        }
-        term.focus();
-      } catch {
-        onNotifyRef.current?.(mRef.current.terminal.pasteFailed, "error");
-      }
-    };
-
-    // Intercept Ctrl+C (when text selected) and Ctrl+F (search)
-    let suppressCtrlCKeyup = false;
-    term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
-      const key = event.key.toLowerCase();
-      const isPrimary = (event.ctrlKey || event.metaKey) && !event.altKey;
-
-      if (isPrimary && !event.shiftKey && key === "f") {
-        if (event.type === "keydown") {
-          event.preventDefault();
-          onOpenSearchRef.current();
-        }
-        return false;
-      }
-
-      if (isPrimary && !event.shiftKey && key === "c") {
-        if (event.type === "keydown") {
-          if (term.hasSelection()) {
-            event.preventDefault();
-            suppressCtrlCKeyup = true;
-            copySelection();
-            return false;
-          }
-          suppressCtrlCKeyup = false;
-          return true;
-        }
-        if (suppressCtrlCKeyup) {
-          if (event.type === "keyup") {
-            suppressCtrlCKeyup = false;
-          }
-          return false;
-        }
-        return true;
-      }
-
-      if (isPrimary && event.shiftKey && key === "c") {
-        if (event.type === "keydown") {
-          event.preventDefault();
-          copySelection();
-        }
-        return false;
-      }
-
-      if (
-        event.ctrlKey &&
-        !event.shiftKey &&
-        !event.altKey &&
-        event.key === "Insert"
-      ) {
-        if (event.type === "keydown" && term.hasSelection()) {
-          event.preventDefault();
-          copySelection();
-        }
-        return false;
-      }
-
-      if (isPrimary && !event.shiftKey && key === "v") {
-        return false;
-      }
-
-      if (isPrimary && event.shiftKey && key === "v") {
-        if (event.type === "keydown") {
-          event.preventDefault();
-          void pasteFromClipboard();
-        }
-        return false;
-      }
-
-      return true;
-    });
-
-    const syncSize = () => {
-      if (!isActiveRef.current) return;
-      if (container.clientWidth === 0 || container.clientHeight === 0) return;
-      try {
-        fitAddon.fit();
-        const size = { cols: term.cols, rows: term.rows };
-        reportTerminalSize(sessionKey, size);
-        onSizeMeasured(sessionKey, size);
-        invoke("resize_pty", { id: sessionKey, ...size }).catch(() => {});
-      } catch {
-        // Ignore transient resize errors while hidden
-      }
-    };
-
-    registerClearHandler(sessionKey, () => {
-      term.clear();
-    });
-
-    // Hydrate backend ring buffer and attach live output stream with seq deduplication
-    let hydrated = false;
-    let lastSeq = 0;
-    const pendingChunks: OutputChunk[] = [];
-
-    const unsubscribe = subscribeOutput(sessionKey, (chunk) => {
-      if (!hydrated) {
-        pendingChunks.push(chunk);
-        return;
-      }
-      if (chunk.seq > lastSeq || chunk.seq === 0) {
-        term.write(chunk.bytes);
-        if (chunk.seq > lastSeq) lastSeq = chunk.seq;
-      }
-    });
-
-    fetchHistory(sessionKey)
-      .then((history) => {
-        if (history.bytes.length > 0) {
-          term.write(history.bytes);
-        }
-        lastSeq = history.seq;
-        hydrated = true;
-        for (const chunk of pendingChunks) {
-          if (chunk.seq > lastSeq || chunk.seq === 0) {
-            term.write(chunk.bytes);
-            if (chunk.seq > lastSeq) lastSeq = chunk.seq;
-          }
-        }
-        pendingChunks.length = 0;
-      })
-      .catch(() => {
-        hydrated = true;
-      });
-
-    const dataDisposable = term.onData((data) => {
-      invoke("write_pty", { id: sessionKey, data }).catch(() => {});
-    });
-
-    const observer = new ResizeObserver(() => {
-      syncSize();
-    });
-    observer.observe(container);
-
-    requestAnimationFrame(syncSize);
-
-    return () => {
-      observer.disconnect();
-      dataDisposable.dispose();
-      unsubscribe();
-      registerClearHandler(sessionKey, null);
-      registerSearchAddon(sessionKey, null);
-      registerExportHandler(sessionKey, null);
-      registerFocusHandler(sessionKey, null);
-      term.dispose();
-      termRef.current = null;
-      fitAddonRef.current = null;
-    };
-  }, [
-    sessionKey,
-    subscribeOutput,
-    fetchHistory,
-    reportTerminalSize,
-    onSizeMeasured,
-    registerClearHandler,
-    registerSearchAddon,
-    registerExportHandler,
-    registerFocusHandler,
-  ]);
-
-  // Apply theme & terminal preferences live without recreating the PTY view
-  useEffect(() => {
-    const term = termRef.current;
-    const container = containerRef.current;
-    const fitAddon = fitAddonRef.current;
-    if (!term) return;
-
-    term.options.theme = terminalTheme;
-    term.options.fontSize = fontSize;
-    term.options.lineHeight = lineHeight;
-    term.options.cursorStyle = cursorStyle;
-    term.options.cursorBlink = cursorBlink;
-    term.options.scrollback = scrollback;
-
-    const viewport = container?.querySelector(
-      ".xterm-viewport"
-    ) as HTMLElement | null;
-    if (viewport && terminalTheme.background) {
-      viewport.style.backgroundColor = terminalTheme.background;
-    }
-
-    if (
-      isActiveRef.current &&
-      fitAddon &&
-      container &&
-      container.clientWidth > 0 &&
-      container.clientHeight > 0
-    ) {
-      term.refresh(0, Math.max(0, term.rows - 1));
-      needsRefreshRef.current = false;
-      try {
-        fitAddon.fit();
-        const size = { cols: term.cols, rows: term.rows };
-        reportTerminalSize(sessionKey, size);
-        onSizeMeasured(sessionKey, size);
-        invoke("resize_pty", { id: sessionKey, ...size }).catch(() => {});
-      } catch {
-        // Ignore transient fit failure
-      }
-    } else {
-      needsRefreshRef.current = true;
-    }
-  }, [
-    terminalTheme,
-    fontSize,
-    lineHeight,
-    cursorStyle,
-    cursorBlink,
-    scrollback,
-    sessionKey,
-    reportTerminalSize,
-    onSizeMeasured,
-  ]);
-
-  useEffect(() => {
-    if (!isActive) return;
-    const raf = requestAnimationFrame(() => {
-      const container = containerRef.current;
-      const term = termRef.current;
-      const fitAddon = fitAddonRef.current;
-      if (!container || !term || !fitAddon) return;
-      if (container.clientWidth === 0 || container.clientHeight === 0) return;
-      try {
-        if (needsRefreshRef.current) {
-          term.refresh(0, Math.max(0, term.rows - 1));
-          needsRefreshRef.current = false;
-        }
-        fitAddon.fit();
-        const size = { cols: term.cols, rows: term.rows };
-        reportTerminalSize(sessionKey, size);
-        onSizeMeasured(sessionKey, size);
-        invoke("resize_pty", { id: sessionKey, ...size }).catch(() => {});
-        term.focus();
-      } catch {
-        // Ignore
-      }
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [isActive, sessionKey, reportTerminalSize, onSizeMeasured]);
-
-  useEffect(() => {
-    if (!isActive && contextMenu) {
-      setContextMenu(null);
-    }
-  }, [isActive, contextMenu]);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        menuRef.current &&
-        !menuRef.current.contains(event.target as Node)
-      ) {
-        setContextMenu(null);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setContextMenu(null);
-        termRef.current?.focus();
-      }
-    };
-    const handleBlur = () => setContextMenu(null);
-
-    window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("blur", handleBlur);
-    return () => {
-      window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("blur", handleBlur);
-    };
-  }, [contextMenu]);
-
-  const handleContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 188));
-    const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 216));
-    setContextMenu({
-      x,
-      y,
-      hasSelection: termRef.current?.hasSelection() ?? false,
-    });
-  };
-
-  const handleMenuCopy = async () => {
-    const term = termRef.current;
-    setContextMenu(null);
-    if (!term || !term.hasSelection()) return;
-    const selected = term.getSelection();
-    if (!selected) return;
-    term.clearSelection();
-    const ok = await copyTextToClipboard(selected);
-    onNotifyRef.current?.(
-      ok ? mRef.current.terminal.copiedSelection : mRef.current.terminal.copyFailed,
-      ok ? "success" : "error"
-    );
-    term.focus();
-  };
-
-  const handleMenuPaste = async () => {
-    const term = termRef.current;
-    setContextMenu(null);
-    if (!term) return;
-    try {
-      if (!navigator.clipboard?.readText) {
-        onNotifyRef.current?.(
-          mRef.current.terminal.clipboardReadUnsupported,
-          "error"
-        );
-        return;
-      }
-      const text = await navigator.clipboard.readText();
-      if (text) {
-        term.paste(text);
-      }
-      term.focus();
-    } catch {
-      onNotifyRef.current?.(mRef.current.terminal.pasteFailed, "error");
-    }
-  };
-
-  const handleMenuSelectAll = () => {
-    const term = termRef.current;
-    setContextMenu(null);
-    if (!term) return;
-    term.selectAll();
-    term.focus();
-  };
-
-  const handleMenuClear = () => {
-    const term = termRef.current;
-    setContextMenu(null);
-    if (!term) return;
-    term.clear();
-    onClearSessionRef.current(sessionKey);
-    term.focus();
-  };
-
-  return (
-    <div
-      onContextMenu={handleContextMenu}
-      className={isActive ? "relative h-full w-full" : "hidden h-full w-full"}
-    >
-      <div ref={containerRef} className="h-full w-full" />
-
-      {contextMenu && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={m.terminal.contextMenuAria}
-          style={{
-            left: contextMenu.x,
-            top: contextMenu.y,
-            boxShadow: "var(--dp-shadow)",
-          }}
-          className="fixed z-50 w-44 rounded-lg border border-[var(--dp-border)] bg-[var(--dp-modal)] py-1 text-xs text-[var(--dp-fg)] select-none"
-        >
-          <button
-            type="button"
-            role="menuitem"
-            disabled={!contextMenu.hasSelection}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => void handleMenuCopy()}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.common.copy}
-            </span>
-            <kbd className="font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
-              Ctrl+C
-            </kbd>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => void handleMenuPaste()}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)]"
-          >
-            <span className="inline-flex items-center gap-2">
-              <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.terminal.paste}
-            </span>
-            <kbd className="font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
-              Ctrl+V
-            </kbd>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleMenuSelectAll}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)]"
-          >
-            <span className="inline-flex items-center gap-2">
-              <TextSelect className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.terminal.selectAll}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setContextMenu(null);
-              onOpenSearchRef.current();
-            }}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)]"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Search className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.terminal.find}
-            </span>
-            <kbd className="font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
-              Ctrl+F
-            </kbd>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              setContextMenu(null);
-              onExportCurrentRef.current();
-            }}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)]"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.terminal.exportLog}
-            </span>
-          </button>
-
-          <div
-            role="separator"
-            className="my-1 border-t border-[var(--dp-border)]"
-          />
-
-          <button
-            type="button"
-            role="menuitem"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleMenuClear}
-            className="flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left transition-colors hover:bg-[var(--dp-surface-hover)]"
-          >
-            <span className="inline-flex items-center gap-2">
-              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-              {m.terminal.clear}
-            </span>
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function StatusBadge({
-  status,
-  exitCode,
-}: {
-  status: ProjectStatus;
-  exitCode: number | null;
-}) {
-  const { m } = useI18n();
-  const styles: Record<ProjectStatus, string> = {
-    running:
-      "border-[var(--dp-accent-border)] bg-[var(--dp-accent-soft)] text-[var(--dp-accent-text)]",
-    starting:
-      "border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] text-[var(--dp-warning-text)]",
-    stopping:
-      "border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] text-[var(--dp-warning-text)]",
-    launched:
-      "border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]",
-    stopped:
-      "border-[var(--dp-border)] bg-[var(--dp-surface)] text-[var(--dp-fg-secondary)]",
-  };
-  const dotStyles: Record<ProjectStatus, string> = {
-    running: "bg-[var(--dp-accent)]",
-    starting: "bg-[var(--dp-warning)] motion-safe:animate-pulse",
-    stopping: "bg-[var(--dp-warning)] motion-safe:animate-pulse",
-    launched: "bg-[var(--dp-info)]",
-    stopped: "bg-[var(--dp-fg-muted)]",
-  };
-  return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${styles[status]}`}
-    >
-      <span
-        aria-hidden="true"
-        className={`h-1.5 w-1.5 rounded-full ${dotStyles[status]}`}
-      />
-      <span>{m.status.ofStatus(status)}</span>
-      {(status === "stopped" || status === "launched") && exitCode !== null && (
-        <span className="font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-muted)]">
-          (exit {exitCode})
-        </span>
-      )}
-    </span>
-  );
-}
+const FOCUS_RING = TERMINAL_FOCUS_RING;
 
 export function TerminalView({
   projects,
@@ -836,6 +123,7 @@ export function TerminalView({
   statuses,
   exitCodes,
   detectedUrls,
+  sessionSnapshots,
   sessionMemoryMap,
   sessionHistoryMap,
   sessionPeakMap,
@@ -941,7 +229,9 @@ export function TerminalView({
     []
   );
 
-  const isMulti = selectedProject ? isMultiCommandProject(selectedProject) : false;
+  const isMulti = selectedProject
+    ? isMultiCommandProject(selectedProject)
+    : false;
   const projectCommands = selectedProject?.commands ?? [];
   const activeCommand = useMemo(() => {
     if (!selectedProject || !isMulti) return null;
@@ -1113,6 +403,20 @@ export function TerminalView({
 
   const status: ProjectStatus = activeSessionStatus;
   const activeMode = resolveRunMode(selectedProject, activeCommand);
+  const currentConfigSnapshot: SessionConfigSnapshot = {
+    command: activeCmdText,
+    cwd: activeCwd,
+    shell: activeCommand?.shell ?? selectedProject.shell ?? null,
+    env: activeCommand
+      ? { ...(selectedProject.env ?? {}), ...(activeCommand.env ?? {}) }
+      : { ...(selectedProject.env ?? {}) },
+    health: activeCommand?.health ?? selectedProject.health,
+    mode: activeMode,
+  };
+  const runningSnapshot = sessionSnapshots?.[activeSessionKey];
+  const configDrifted =
+    status === "running" &&
+    hasSessionConfigDrifted(runningSnapshot, currentConfigSnapshot);
   const exitCode = exitCodes[activeSessionKey] ?? null;
   const isTransitioning = status === "starting" || status === "stopping";
   const activeSize = sizesById[activeSessionKey];
@@ -1179,6 +483,11 @@ export function TerminalView({
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-[var(--dp-terminal-bg)]">
+      <div className="border-b border-[var(--dp-border)] bg-[var(--dp-sidebar)] px-4 py-1.5">
+        <ServiceTools key={JSON.stringify([activeSessionKey, runningSnapshot?.run])} snapshot={runningSnapshot} project={selectedProject} projects={projects}
+          commandId={activeCommandId} status={status} exitCode={exitCode} visible={isVisible}
+          url={detectedUrls[activeSessionKey!]}/>
+      </div>
       {/* Top Toolbar */}
       <header className="border-b border-[var(--dp-border)] bg-[var(--dp-sidebar)] px-4 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1448,7 +757,6 @@ export function TerminalView({
               type="button"
               onClick={() => {
                 clearHandlersRef.current.get(activeSessionKey)?.();
-                onClearHistory(activeSessionKey);
               }}
               aria-label={m.terminal.clearScreenAria}
               title={m.terminal.clear}
@@ -1643,78 +951,43 @@ export function TerminalView({
           )}
         </div>
 
+        {/* Running Session Config Drift Notice */}
+        {configDrifted && runningSnapshot && (
+          <div
+            title={m.terminal.configDriftTooltip(
+              runningSnapshot.command,
+              currentConfigSnapshot.command
+            )}
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--dp-warning-border)] bg-[var(--dp-warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--dp-warning-text)]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <AlertTriangle
+                className="h-3.5 w-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium">
+                {m.terminal.configDriftNotice}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRestart(selectedProject.id, activeCommandId)}
+              className={`inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[var(--dp-warning-border)] bg-[var(--dp-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--dp-fg)] transition-colors hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
+            >
+              <RotateCw className="h-3 w-3" aria-hidden="true" />
+              {m.terminal.restartToApply}
+            </button>
+          </div>
+        )}
+
         {/* Inline Expandable Session Process Tree Memory Breakdown */}
         {memDetailsOpen && isActiveStatus(status) && activeSessionMemory && (
-          <div
-            id={memDetailsId}
-            className="mt-2 rounded-lg border border-[var(--dp-border)] bg-[var(--dp-bg)]/90 px-3 py-2 text-[11px]"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
-              <div className="flex items-center gap-2">
-                <span className="font-medium text-[var(--dp-fg)]">
-                  {m.terminal.memDetailsTitle}
-                </span>
-                {activeSessionMemory.rootPid && (
-                  <span className="rounded border border-[var(--dp-border)] bg-[var(--dp-surface)] px-1.5 py-px font-mono-dev text-[10px] text-[var(--dp-fg-muted)]">
-                    PID {activeSessionMemory.rootPid}
-                  </span>
-                )}
-              </div>
-              {onOpenMemoryMonitor && (
-                <button
-                  type="button"
-                  onClick={onOpenMemoryMonitor}
-                  className={`cursor-pointer rounded border border-[var(--dp-info-border)] bg-[var(--dp-info-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--dp-info-text)] transition-opacity hover:opacity-90 ${FOCUS_RING}`}
-                >
-                  {m.terminal.memOpenMonitor}
-                </button>
-              )}
-            </div>
-            <div className="max-h-36 divide-y divide-[var(--dp-border-subtle)] overflow-y-auto">
-              {activeSessionMemory.processes.map((proc) => {
-                const barPct =
-                  activeSessionMemory.rssBytes > 0
-                    ? Math.max(
-                        2,
-                        Math.min(
-                          100,
-                          (proc.rssBytes / activeSessionMemory.rssBytes) * 100
-                        )
-                      )
-                    : 0;
-                return (
-                  <div
-                    key={proc.pid}
-                    className="grid grid-cols-[minmax(0,1fr)_auto_auto_56px] items-center gap-3 py-1 font-mono-dev tabular-nums"
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="shrink-0 text-[10px] text-[var(--dp-fg-muted)]">
-                        #{proc.pid}
-                      </span>
-                      <span className="truncate text-[var(--dp-fg-secondary)]">
-                        {proc.name}
-                      </span>
-                    </div>
-                    <span className="text-[var(--dp-fg)]">
-                      {formatBytes(proc.rssBytes)}
-                    </span>
-                    <span className="hidden text-[10px] text-[var(--dp-fg-muted)] sm:inline">
-                      {m.terminal.memPrivate(formatBytes(proc.privateBytes))}
-                    </span>
-                    <div
-                      aria-hidden="true"
-                      className="h-1.5 w-14 overflow-hidden rounded-full bg-[var(--dp-surface)]"
-                    >
-                      <div
-                        style={{ width: `${barPct}%` }}
-                        className="h-full rounded-full bg-[var(--dp-accent)]"
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <TerminalMemoryDetails
+            memDetailsId={memDetailsId}
+            activeSessionMemory={activeSessionMemory}
+            onOpenMemoryMonitor={onOpenMemoryMonitor}
+            focusRingClass={FOCUS_RING}
+          />
         )}
       </header>
 
@@ -1731,104 +1004,19 @@ export function TerminalView({
       >
         {/* Floating Terminal Search Bar */}
         {searchOpen && (
-          <div
-            style={{ boxShadow: "var(--dp-shadow)" }}
-            className="absolute top-3 right-5 z-30 flex items-center gap-1 rounded-lg border border-[var(--dp-border-strong)] bg-[var(--dp-modal)] px-2 py-1.5 text-xs text-[var(--dp-fg)]"
-          >
-            <Search
-              className="h-3.5 w-3.5 shrink-0 text-[var(--dp-fg-muted)]"
-              aria-hidden="true"
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  closeSearchBar();
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  runSearchStep(e.shiftKey ? "prev" : "next");
-                }
-              }}
-              placeholder={m.terminal.findPlaceholder}
-              aria-label={m.terminal.findInputAria}
-              className="w-40 bg-transparent px-1 text-xs text-[var(--dp-fg)] placeholder-[var(--dp-fg-muted)] focus:outline-none"
-            />
-
-            {searchQuery && searchMatchInfo && (
-              <span className="min-w-9 text-center font-mono-dev text-[10px] tabular-nums text-[var(--dp-fg-muted)]">
-                {searchMatchInfo.count > 0
-                  ? `${searchMatchInfo.index + 1}/${searchMatchInfo.count}`
-                  : "0/0"}
-              </span>
-            )}
-
-            <button
-              type="button"
-              aria-pressed={searchCaseSensitive}
-              onClick={() => setSearchCaseSensitive((v) => !v)}
-              title={m.terminal.matchCase}
-              aria-label={m.terminal.matchCase}
-              className={`cursor-pointer rounded p-1 transition-colors ${
-                searchCaseSensitive
-                  ? "bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
-                  : "text-[var(--dp-fg-muted)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)]"
-              } ${FOCUS_RING}`}
-            >
-              <CaseSensitive className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={searchRegex}
-              onClick={() => setSearchRegex((v) => !v)}
-              title={m.terminal.useRegex}
-              aria-label={m.terminal.useRegex}
-              className={`cursor-pointer rounded p-1 transition-colors ${
-                searchRegex
-                  ? "bg-[var(--dp-info-soft)] text-[var(--dp-info-text)]"
-                  : "text-[var(--dp-fg-muted)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)]"
-              } ${FOCUS_RING}`}
-            >
-              <Regex className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              disabled={!searchQuery}
-              onClick={() => runSearchStep("prev")}
-              title={m.terminal.prevMatchTitle}
-              aria-label={m.terminal.prevMatchAria}
-              className={`cursor-pointer rounded p-1 text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] disabled:opacity-40 ${FOCUS_RING}`}
-            >
-              <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              disabled={!searchQuery}
-              onClick={() => runSearchStep("next")}
-              title={m.terminal.nextMatchTitle}
-              aria-label={m.terminal.nextMatchAria}
-              className={`cursor-pointer rounded p-1 text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] disabled:opacity-40 ${FOCUS_RING}`}
-            >
-              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-
-            <button
-              type="button"
-              onClick={closeSearchBar}
-              title={m.terminal.closeFindTitle}
-              aria-label={m.terminal.closeFindAria}
-              className={`cursor-pointer rounded p-1 text-[var(--dp-fg-muted)] hover:bg-[var(--dp-surface-hover)] hover:text-[var(--dp-fg)] ${FOCUS_RING}`}
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
+          <TerminalSearchBar
+            searchInputRef={searchInputRef}
+            searchQuery={searchQuery}
+            onChangeQuery={setSearchQuery}
+            searchCaseSensitive={searchCaseSensitive}
+            onToggleCaseSensitive={() => setSearchCaseSensitive((v) => !v)}
+            searchRegex={searchRegex}
+            onToggleRegex={() => setSearchRegex((v) => !v)}
+            searchMatchInfo={searchMatchInfo}
+            onStep={runSearchStep}
+            onClose={closeSearchBar}
+            focusRingClass={FOCUS_RING}
+          />
         )}
 
         {mountedIds.map((sessionKey) => (

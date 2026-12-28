@@ -1,14 +1,17 @@
 use crate::config::{
-    make_session_key, ConfigManager, ConfigPayload, LaunchBinding, ProjectConfig,
+    self, make_session_key, workspaces::{prefix, Workspaces}, ConfigPayload, ImportPreview, LaunchBinding,
+    ProjectConfig, RunMode,
 };
 use crate::detector::{self, DetectedProject};
 use crate::i18n::{self, TrayMenuState};
+use crate::logger;
 use crate::memory_monitor::{self, MemorySnapshot};
-use crate::pty_manager::{self, ProjectStatus, PtyHistoryPayload, PtyManager};
+use crate::pty_manager::{
+    self, ProjectStatus, PtyHistoryPayload, PtyManager, SessionConfigSnapshot,
+};
 use crate::CloseToTray;
 use std::collections::HashMap;
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -19,17 +22,21 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
-pub fn get_config(config: State<'_, ConfigManager>) -> ConfigPayload {
-    config.get_payload()
+pub fn get_config(spaces: State<'_, Workspaces>, workspace: Option<String>) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    Ok(config.get_payload())
 }
 
 #[tauri::command]
 pub async fn save_project(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     project: ProjectConfig,
     previous_id: Option<String>,
+    revision: u64,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
     let trimmed_prev = previous_id
         .as_deref()
         .map(str::trim)
@@ -37,12 +44,12 @@ pub async fn save_project(
         .map(str::to_string);
     let new_id = project.id.trim().to_string();
 
-    let payload = config.upsert_project(project, trimmed_prev.as_deref())?;
+    let payload = config.upsert_project(project, trimmed_prev.as_deref(), revision)?;
     if let Some(old_id) = trimmed_prev.as_ref()
         && old_id != &new_id
     {
         let app_clone = app.clone();
-        let old_clone = old_id.clone();
+        let old_clone = format!("{scope}{old_id}");
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let state = app_clone.state::<PtyManager>();
             state.stop_project_sessions(&app_clone, &old_clone);
@@ -51,17 +58,27 @@ pub async fn save_project(
         .await;
     }
 
+    let valid_keys = config::collect_valid_session_keys(&payload.projects);
+    let app_prune = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_prune.state::<PtyManager>();
+        state.prune_orphan_sessions(&app_prune, &valid_keys, &scope);
+    })
+    .await;
+
     Ok(payload)
 }
 
 #[tauri::command]
 pub async fn delete_project(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     id: String,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
     let app_clone = app.clone();
-    let id_clone = id.clone();
+    let id_clone = format!("{scope}{id}");
 
     let payload = config.delete_project(&id)?;
     let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -75,67 +92,89 @@ pub async fn delete_project(
 }
 
 #[tauri::command]
-pub fn create_group(config: State<'_, ConfigManager>, name: String) -> Result<ConfigPayload, String> {
+pub fn create_group(spaces: State<'_, Workspaces>, workspace: Option<String>, name: String) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.create_group(&name)
 }
 
 #[tauri::command]
 pub fn rename_group(
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     old_name: String,
     new_name: String,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.rename_group(&old_name, &new_name)
 }
 
 #[tauri::command]
-pub fn delete_group(config: State<'_, ConfigManager>, name: String) -> Result<ConfigPayload, String> {
+pub fn delete_group(spaces: State<'_, Workspaces>, workspace: Option<String>, name: String) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.delete_group(&name)
 }
 
 #[tauri::command]
 pub fn save_binding(
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     binding: LaunchBinding,
+    revision: u64,
 ) -> Result<ConfigPayload, String> {
-    config.upsert_binding(binding)
+    let config = spaces.config(workspace.as_deref())?;
+    config.upsert_binding(binding, revision)
 }
 
 #[tauri::command]
-pub fn delete_binding(config: State<'_, ConfigManager>, id: String) -> Result<ConfigPayload, String> {
+pub fn delete_binding(spaces: State<'_, Workspaces>, workspace: Option<String>, id: String) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.delete_binding(&id)
 }
 
 #[tauri::command]
 pub fn reorder_projects(
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     ordered_ids: Vec<String>,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.reorder_projects(&ordered_ids)
 }
 
 #[tauri::command]
 pub fn reorder_groups(
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     ordered_names: Vec<String>,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.reorder_groups(&ordered_names)
 }
 
 #[tauri::command]
 pub fn reorder_bindings(
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     ordered_ids: Vec<String>,
 ) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
     config.reorder_bindings(&ordered_ids)
+}
+
+fn check_export_path(path: &Path) -> Result<(), String> {
+    let dir = config::config_dir()?.canonicalize().map_err(|e| e.to_string())?;
+    let parent = path.parent().ok_or("Invalid path")?.canonicalize().map_err(|e| e.to_string())?;
+    if path.is_symlink() || parent.starts_with(dir.join("config-history")) || parent.starts_with(dir.join("workspaces"))
+        || (parent == dir && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("projects.json")))
+    {
+        return Err(i18n::tr("不能覆盖配置或本地历史", "Cannot overwrite configuration or local history").into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn export_config_file(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
+    include_env: Option<bool>,
 ) -> Result<Option<String>, String> {
-    let json = config.export_json()?;
+    let config = spaces.config(workspace.as_deref())?;
+    let json = config.export_json(include_env.unwrap_or(false))?;
     tauri::async_runtime::spawn_blocking(move || {
         let picked = app
             .dialog()
@@ -154,6 +193,7 @@ pub async fn export_config_file(
                 format!("无法解析保存路径: {}", e)
             }
         })?;
+        check_export_path(&path)?;
         fs::write(&path, json).map_err(|e| {
             if i18n::is_en() {
                 format!("Failed to write exported config: {}", e)
@@ -174,11 +214,114 @@ pub async fn export_config_file(
 }
 
 #[tauri::command]
+pub async fn preview_import_config_file(app: AppHandle, spaces: State<'_, Workspaces>, workspace: Option<String>, replace: Option<bool>) -> Result<Option<ImportPreview>, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let picked_file = tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title(i18n::tr("导入 DevPanel 配置", "Import DevPanel Config"))
+            .add_filter("JSON", &["json"])
+            .blocking_pick_file();
+        let Some(file_path) = picked else {
+            return Ok::<Option<(String, String)>, String>(None);
+        };
+        let path = file_path.into_path().map_err(|e| {
+            if i18n::is_en() {
+                format!("Failed to resolve import path: {}", e)
+            } else {
+                format!("无法解析导入路径: {}", e)
+            }
+        })?;
+        let raw = fs::read_to_string(&path).map_err(|e| {
+            if i18n::is_en() {
+                format!("Failed to read import file: {}", e)
+            } else {
+                format!("读取导入文件失败: {}", e)
+            }
+        })?;
+        Ok(Some((path.to_string_lossy().to_string(), raw)))
+    })
+    .await
+    .map_err(|e| {
+        if i18n::is_en() {
+            format!("Import task failed: {}", e)
+        } else {
+            format!("导入任务异常: {}", e)
+        }
+    })??;
+
+    let Some((file_path, raw)) = picked_file else {
+        return Ok(None);
+    };
+
+    let plan = config.plan(&raw, replace.unwrap_or(false), &Default::default())?;
+    let mut preview = config::build_import_preview(file_path, raw)?;
+    preview.auto_start_count = plan.auto_keys.len();
+    for item in &mut preview.items {
+        let key = make_session_key(&item.project_id, item.command_id.as_deref());
+        item.auto_start = plan.auto_keys.contains(&key);
+    }
+    Ok(Some(preview))
+}
+
+#[tauri::command]
+pub fn list_config_history(spaces: State<'_, Workspaces>, workspace: Option<String>) -> Result<Vec<String>, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    config.history()
+}
+
+#[tauri::command]
+pub async fn recover_config(app: AppHandle, spaces: State<'_, Workspaces>, workspace: Option<String>, backup: Option<String>, revision: u64) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    let payload = config.recover(backup, revision)?;
+    if payload.error.is_none() {
+        let keys = config::collect_valid_session_keys(&payload.projects);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            app.state::<PtyManager>().prune_orphan_sessions(&app, &keys, &scope);
+        }).await;
+    }
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn plan_import_config(spaces: State<'_, Workspaces>, workspace: Option<String>, raw_json: String, replace: bool, options: config::ImportOptions) -> Result<config::ImportPlan, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    config.plan(&raw_json, replace, &options)
+}
+
+#[tauri::command]
+pub async fn apply_import_config(
+    app: AppHandle,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
+    raw_json: String,
+    options: config::ImportOptions,
+    replace: bool,
+    strip_auto_start: Option<bool>,
+) -> Result<ConfigPayload, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    let payload = config.import_json(&raw_json, replace, strip_auto_start.unwrap_or(true), options)?;
+    let valid_keys = config::collect_valid_session_keys(&payload.projects);
+    let app_prune = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_prune.state::<PtyManager>();
+        state.prune_orphan_sessions(&app_prune, &valid_keys, &scope);
+    })
+    .await;
+    Ok(payload)
+}
+
+#[tauri::command]
 pub async fn import_config_file(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    spaces: State<'_, Workspaces>, workspace: Option<String>,
     replace: bool,
+    strip_auto_start: Option<bool>,
 ) -> Result<Option<ConfigPayload>, String> {
+    let config = spaces.config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
     let picked_content = tauri::async_runtime::spawn_blocking(move || {
         let picked = app
             .dialog()
@@ -218,7 +361,13 @@ pub async fn import_config_file(
         return Ok(None);
     };
 
-    config.import_json(&raw, replace).map(Some)
+    let payload = config.import_json(&raw, replace, strip_auto_start.unwrap_or(true), Default::default())?;
+    let keys = config::collect_valid_session_keys(&payload.projects);
+    let app = spaces.app_handle();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<PtyManager>().prune_orphan_sessions(&app, &keys, &scope);
+    }).await.map_err(|e| e.to_string())?;
+    Ok(Some(payload))
 }
 
 #[tauri::command]
@@ -245,6 +394,7 @@ pub async fn export_log_file(
                 format!("无法解析保存路径: {}", e)
             }
         })?;
+        check_export_path(&path)?;
         fs::write(&path, content).map_err(|e| {
             if i18n::is_en() {
                 format!("Failed to write log file: {}", e)
@@ -265,6 +415,11 @@ pub async fn export_log_file(
 }
 
 #[tauri::command]
+pub fn get_readiness(pty: State<'_, PtyManager>) -> HashMap<String, pty_manager::Readiness> {
+    pty.readiness()
+}
+
+#[tauri::command]
 pub fn get_all_statuses(pty: State<'_, PtyManager>) -> HashMap<String, ProjectStatus> {
     pty.get_all_statuses()
 }
@@ -275,32 +430,51 @@ pub fn get_detected_urls(pty: State<'_, PtyManager>) -> HashMap<String, String> 
 }
 
 #[tauri::command]
+pub fn get_session_snapshots(pty: State<'_, PtyManager>, workspace: Option<String>) -> HashMap<String, SessionConfigSnapshot> {
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    pty.get_session_snapshots().into_iter()
+        .filter(|(key, _)| config::workspaces::belongs(key, &scope)).collect()
+}
+
+#[tauri::command]
 pub fn set_pty_subscription(pty: State<'_, PtyManager>, id: String, subscribed: bool) {
     pty.set_subscription(&id, subscribed);
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartContext {
+    workspace: Option<String>,
+    requires: Option<HashMap<String, u64>>,
+    retry_revision: Option<u64>,
 }
 
 #[tauri::command]
 pub async fn start_project(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    context: Option<StartContext>,
     id: String,
     command_id: Option<String>,
     default_shell: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let project = config.get_project(&id).ok_or_else(|| {
+    let StartContext { workspace, requires, retry_revision } = context.unwrap_or_default();
+    let config = app.state::<Workspaces>().config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    let project = config.get_project(&id, retry_revision)?.ok_or_else(|| {
         if i18n::is_en() {
             format!("Project not found: {}", id)
         } else {
             format!("未找到项目: {}", id)
         }
     })?;
-    let resolved = project.resolve_command(command_id.as_deref())?;
-
+    let mut resolved = project.resolve_command(command_id.as_deref())?;
+    resolved.session_key.insert_str(0, &scope);
+    let session_id = app.state::<PtyManager>().reserve_start(&app, &resolved, None, requires.as_ref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let pty = app.state::<PtyManager>();
-        pty.start_command(&app, &resolved, default_shell.as_deref(), cols, rows)
+        pty.start_command(&app, &resolved, session_id, default_shell.as_deref(), cols, rows)
     })
     .await
     .map_err(|e| {
@@ -366,10 +540,10 @@ pub async fn stop_sessions(app: AppHandle, session_keys: Vec<String>) -> Result<
 }
 
 #[tauri::command]
-pub async fn stop_all_projects(app: AppHandle) -> Result<(), String> {
+pub async fn stop_all_projects(app: AppHandle, workspace: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let pty = app.state::<PtyManager>();
-        pty.stop_all_projects(&app);
+        pty.stop_workspace(&app, &prefix(workspace.as_deref().unwrap_or("default")));
     })
     .await
     .map_err(|e| {
@@ -384,27 +558,66 @@ pub async fn stop_all_projects(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub async fn restart_project(
     app: AppHandle,
-    config: State<'_, ConfigManager>,
+    workspace: Option<String>,
     id: String,
     command_id: Option<String>,
     default_shell: Option<String>,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let project = config.get_project(&id).ok_or_else(|| {
+    let config = app.state::<Workspaces>().config(workspace.as_deref())?;
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    let project = config.get_project(&id, None)?.ok_or_else(|| {
         if i18n::is_en() {
             format!("Project not found: {}", id)
         } else {
             format!("未找到项目: {}", id)
         }
     })?;
-    let resolved = project.resolve_command(command_id.as_deref())?;
+    let mut resolved = project.resolve_command(command_id.as_deref())?;
+    resolved.session_key.insert_str(0, &scope);
 
     tauri::async_runtime::spawn_blocking(move || {
         let pty = app.state::<PtyManager>();
-        pty.stop_project(&app, &resolved.session_key)?;
-        thread::sleep(Duration::from_millis(150));
-        pty.start_command(&app, &resolved, default_shell.as_deref(), cols, rows)
+        let candidate_port = if resolved.mode == RunMode::Service {
+            pty.get_detected_url(&resolved.session_key)
+                .as_deref()
+                .and_then(pty_manager::extract_local_port)
+                .or_else(|| {
+                    resolved
+                        .url
+                        .as_deref()
+                        .and_then(pty_manager::extract_local_port)
+                })
+        } else {
+            None
+        };
+
+        let token = pty.stop_for_restart(&app, &resolved.session_key)?;
+        let session_id = pty.reserve_start(&app, &resolved, Some(token), None)?;
+
+        if resolved.mode == RunMode::Service {
+            if let Some(port) = candidate_port {
+                if pty_manager::wait_for_port_release(port, Duration::from_millis(3000)) {
+                    logger::info(
+                        "restart",
+                        &format!("session={} port={} released", resolved.session_key, port),
+                    );
+                } else {
+                    logger::warn(
+                        "restart",
+                        &format!(
+                            "session={} port={} still in use after 3000ms wait",
+                            resolved.session_key, port
+                        ),
+                    );
+                }
+            } else {
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+
+        pty.start_command(&app, &resolved, session_id, default_shell.as_deref(), cols, rows)
     })
     .await
     .map_err(|e| {
@@ -432,13 +645,13 @@ pub fn resize_pty(
 }
 
 #[tauri::command]
-pub fn get_pty_history(pty: State<'_, PtyManager>, id: String) -> PtyHistoryPayload {
-    pty.get_history(&id)
+pub fn get_pty_history(pty: State<'_, PtyManager>, id: String, since: Option<u64>) -> PtyHistoryPayload {
+    pty.get_history(&id, since.unwrap_or(0))
 }
 
 #[tauri::command]
-pub fn clear_pty_history(pty: State<'_, PtyManager>, id: String) {
-    pty.clear_history(&id);
+pub fn clear_pty_history(pty: State<'_, PtyManager>, id: String) -> u64 {
+    pty.clear_history(&id)
 }
 
 #[tauri::command]
@@ -713,27 +926,52 @@ pub fn get_platform() -> &'static str {
 }
 
 #[tauri::command]
+pub async fn diagnose_port(pty: State<'_, PtyManager>, port: u16) -> Result<crate::ports::PortReport, String> {
+    let sessions = pty.get_active_session_processes();
+    tauri::async_runtime::spawn_blocking(move || crate::ports::diagnose(port, &sessions)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn check_port_in_use(port: u16) -> bool {
-    tauri::async_runtime::spawn_blocking(move || {
-        let addrs = [
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
-        ];
-        addrs
-            .iter()
-            .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(120)).is_ok())
-    })
-    .await
-    .unwrap_or(false)
+    tauri::async_runtime::spawn_blocking(move || pty_manager::is_local_port_in_use(port))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub fn log_frontend_event(level: String, target: String, message: String) {
+    match level.to_ascii_uppercase().as_str() {
+        "ERROR" => logger::error(&target, &message),
+        "WARN" => logger::warn(&target, &message),
+        _ => logger::info(&target, &message),
+    }
+}
+
+#[tauri::command]
+pub fn open_logs_folder(app: AppHandle) -> Result<(), String> {
+    let dir = logger::logs_dir()?;
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| {
+            if i18n::is_en() {
+                format!("Failed to open logs folder: {}", e)
+            } else {
+                format!("打开日志目录失败: {}", e)
+            }
+        })
 }
 
 #[tauri::command]
 pub async fn get_memory_snapshot(
+    workspace: Option<String>,
     pty: State<'_, PtyManager>,
     include_top_processes: Option<bool>,
     top_limit: Option<usize>,
 ) -> Result<MemorySnapshot, String> {
-    let active_sessions = pty.get_active_session_processes();
+    let scope = prefix(workspace.as_deref().unwrap_or("default"));
+    let mut active_sessions = pty.get_active_session_processes();
+    active_sessions.retain(|s| config::workspaces::belongs(&s.session_key, &scope));
+    for s in &mut active_sessions { s.session_key.drain(..scope.len()); }
     let include_top = include_top_processes.unwrap_or(false);
     let limit = top_limit.unwrap_or(30);
 

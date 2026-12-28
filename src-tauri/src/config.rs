@@ -1,4 +1,48 @@
+mod storage;
+pub mod workspaces;
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryPolicy {
+    pub limit: u8,
+    pub delay_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheck {
+    pub tcp: Option<u16>,
+    pub http: Option<u16>,
+    pub path: Option<String>,
+    pub status: Option<u16>,
+    pub contains: Option<String>,
+    pub keyword: Option<String>,
+    pub timeout_ms: u64,
+    pub interval_ms: u64,
+}
+
+impl HealthCheck {
+    fn validate(&self) -> Result<(), String> {
+        if (self.tcp.is_none() && self.http.is_none() && self.keyword.is_none())
+            || self.tcp == Some(0) || self.http == Some(0)
+            || self.path.as_ref().is_some_and(|s| !s.starts_with('/') || s.len() > 2048 || !s.bytes().all(|b| b.is_ascii_graphic()))
+            || self.status.is_some_and(|s| !(100..600).contains(&s))
+            || self.contains.as_ref().is_some_and(|s| s.len() > 4096)
+            || self.keyword.as_ref().is_some_and(|s| s.trim().is_empty() || s.len() > 512)
+            || !(100..=3600000).contains(&self.timeout_ms)
+            || !(100..=60000).contains(&self.interval_ms)
+        {
+            return Err(i18n::tr("请检查就绪条件、端口、路径和时间范围", "Check readiness conditions, ports, path and timing").into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests;
+mod merge;
+pub use merge::{ImportOptions, ImportPlan};
 use crate::i18n;
+use crate::logger;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -57,6 +101,10 @@ pub struct ProjectCommand {
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_start: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RunMode>,
 }
 
@@ -79,12 +127,17 @@ pub struct ProjectConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false", rename = "autoStart")]
     pub auto_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
     #[serde(default, skip_serializing_if = "RunMode::is_default")]
     pub mode: RunMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCommand {
+    pub health: Option<HealthCheck>,
     pub session_key: String,
     pub project_id: String,
     pub command_id: Option<String>,
@@ -154,6 +207,7 @@ impl ProjectConfig {
                 shell: self.shell.clone(),
                 url: self.url.clone(),
                 env: self.env.clone(),
+                health: self.health.clone(),
                 mode: self.mode,
             });
         }
@@ -184,6 +238,7 @@ impl ProjectConfig {
             shell: cmd.shell.clone().or_else(|| self.shell.clone()),
             url: cmd.url.clone().or_else(|| self.url.clone()),
             env: merged_env,
+            health: cmd.health.clone().or_else(|| self.health.clone()),
             mode: cmd.mode.unwrap_or(self.mode),
         })
     }
@@ -205,6 +260,12 @@ pub struct LaunchBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub targets: Vec<BindingTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependencies: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continue_independent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub sequential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,8 +274,27 @@ pub struct LaunchBinding {
     pub auto_start: bool,
 }
 
+impl LaunchBinding {
+    pub fn remap_dependencies(&mut self, ids: &BTreeMap<String, String>) {
+        let remap = |key: String| {
+            let (id, suffix) = key.split_once("::").map_or((key.as_str(), None), |(p, c)| (p, Some(c)));
+            ids.get(id).map(|p| make_session_key(p, suffix)).unwrap_or(key)
+        };
+        if let Some(edges) = self.dependencies.take() {
+            self.dependencies = Some(edges.into_iter().map(|(k, v)|
+                (remap(k), v.into_iter().map(remap).collect())).collect());
+        }
+    }
+}
+
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+pub type ConfigReloadCallback = Arc<dyn Fn(&ProjectsFile) + Send + Sync>;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectsFile {
+    #[serde(default, rename = "schemaVersion", skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     pub projects: Vec<ProjectConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
@@ -224,7 +304,68 @@ pub struct ProjectsFile {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportPreviewItem {
+    pub project_id: String,
+    pub project_name: String,
+    pub command_id: Option<String>,
+    pub command_name: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub auto_start: bool,
+    pub env_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    pub file_path: String,
+    pub raw_json: String,
+    pub project_count: usize,
+    pub group_count: usize,
+    pub binding_count: usize,
+    pub auto_start_count: usize,
+    pub env_var_count: usize,
+    pub items: Vec<ImportPreviewItem>,
+}
+
+pub fn collect_valid_session_keys(projects: &[ProjectConfig]) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for p in projects {
+        if p.commands.is_empty() {
+            keys.insert(p.id.clone());
+        } else {
+            for cmd in &p.commands {
+                keys.insert(make_session_key(&p.id, Some(&cmd.id)));
+            }
+        }
+    }
+    keys
+}
+
+fn migrate_config_file(mut file: ProjectsFile) -> Result<ProjectsFile, String> {
+    match file.schema_version {
+        None | Some(0..=CURRENT_SCHEMA_VERSION) => {
+            file.schema_version = Some(CURRENT_SCHEMA_VERSION);
+            Ok(file)
+        }
+        Some(v) => Err(if i18n::is_en() {
+            format!(
+                "Config schemaVersion v{} is newer than supported v{}; please upgrade DevPanel",
+                v, CURRENT_SCHEMA_VERSION
+            )
+        } else {
+            format!(
+                "配置文件版本 v{} 高于当前支持版本 v{}，请升级 DevPanel",
+                v, CURRENT_SCHEMA_VERSION
+            )
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigPayload {
+    pub revision: u64,
     pub projects: Vec<ProjectConfig>,
     pub groups: Vec<String>,
     pub bindings: Vec<LaunchBinding>,
@@ -281,6 +422,8 @@ pub fn default_projects() -> Vec<ProjectConfig> {
             commands: Vec::new(),
             env: BTreeMap::new(),
             auto_start: false,
+            health: None,
+            retry: None,
             mode: RunMode::Service,
         },
         ProjectConfig {
@@ -294,12 +437,22 @@ pub fn default_projects() -> Vec<ProjectConfig> {
             commands: Vec::new(),
             env: BTreeMap::new(),
             auto_start: false,
+            health: None,
+            retry: None,
             mode: RunMode::Service,
         },
     ]
 }
 
 fn validate_project(p: &ProjectConfig) -> Result<(), String> {
+    for policy in p.retry.iter().chain(p.commands.iter().filter_map(|c| c.retry.as_ref())) {
+        if policy.limit > 20 || !(250..=60000).contains(&policy.delay_ms) {
+            return Err(i18n::tr("重试次数应为 0–20，初始延迟为 250–60000 ms", "Use 0–20 retries and 250–60000 ms delay").into());
+        }
+    }
+    for health in p.health.iter().chain(p.commands.iter().filter_map(|c| c.health.as_ref())) {
+        health.validate()?;
+    }
     if p.id.trim().is_empty() {
         return Err(i18n::tr("项目缺少有效的 id", "Project is missing a valid id").to_string());
     }
@@ -464,10 +617,11 @@ pub fn parse_config_json(content: &str) -> Result<ProjectsFile, String> {
         return Err(i18n::tr("配置文件内容为空", "Configuration file is empty").to_string());
     }
 
-    let mut file = match serde_json::from_str::<ProjectsFile>(trimmed) {
+    let raw_file = match serde_json::from_str::<ProjectsFile>(trimmed) {
         Ok(file) => file,
         Err(obj_err) => match serde_json::from_str::<Vec<ProjectConfig>>(trimmed) {
             Ok(list) => ProjectsFile {
+                schema_version: None,
                 projects: list,
                 groups: Vec::new(),
                 bindings: Vec::new(),
@@ -481,6 +635,7 @@ pub fn parse_config_json(content: &str) -> Result<ProjectsFile, String> {
             }
         },
     };
+    let mut file = migrate_config_file(raw_file)?;
 
     let mut seen_projects = HashSet::new();
     for (idx, p) in file.projects.iter_mut().enumerate() {
@@ -493,6 +648,7 @@ pub fn parse_config_json(content: &str) -> Result<ProjectsFile, String> {
             .map(str::to_string);
         p.env = clean_env_map(std::mem::take(&mut p.env));
         for cmd in &mut p.commands {
+            cmd.id = cmd.id.trim().to_string();
             cmd.env = clean_env_map(std::mem::take(&mut cmd.env));
         }
         validate_project(p).map_err(|err| {
@@ -553,86 +709,90 @@ pub fn ensure_config_file() -> Result<PathBuf, String> {
     let path = dir.join("projects.json");
     if !path.exists() {
         let initial = ProjectsFile {
+            schema_version: Some(CURRENT_SCHEMA_VERSION),
             projects: default_projects(),
             groups: Vec::new(),
             bindings: Vec::new(),
         };
         let json = serde_json::to_string_pretty(&initial)
             .map_err(|e| format!("序列化默认配置失败: {}", e))?;
-        fs::write(&path, json).map_err(|e| format!("写入默认配置文件失败: {}", e))?;
+        storage::save(&path, None, json.as_bytes(), false)?;
     }
 
     Ok(path)
 }
 
-pub fn save_config_atomic(path: &Path, data: &ProjectsFile) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
-    }
+fn conflict() -> String {
+    i18n::tr("配置已变更，请重新加载后再试", "Configuration changed. Reload and retry.").into()
+}
 
-    let json =
-        serde_json::to_string_pretty(data).map_err(|e| format!("序列化配置失败: {}", e))?;
+#[derive(Default)]
+struct ConfigState {
+    data: ProjectsFile,
+    original: Option<Vec<u8>>,
+    error: Option<String>,
+    revision: u64,
+}
 
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, &json).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
-
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        if let Err(write_err) = fs::write(path, &json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "保存配置文件失败 (rename: {}; write: {})",
-                rename_err, write_err
-            ));
+impl ConfigState {
+    fn reload(&mut self, path: &Path) -> bool {
+        let read = fs::read(path);
+        let parsed = match &read {
+            Ok(bytes) => std::str::from_utf8(bytes).map_err(|e| e.to_string()).and_then(parse_config_json),
+            Err(err) => Err(err.to_string()),
+        };
+        let bytes = read.ok();
+        if self.revision != 0 && self.original == bytes && self.error.as_ref() == parsed.as_ref().err() {
+            return false;
         }
-        let _ = fs::remove_file(&tmp_path);
+        self.revision += 1;
+        self.original = bytes;
+        match parsed {
+            Ok(data) => {
+                self.data = data;
+                self.error = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+        true
     }
 
-    Ok(())
+    fn payload(&self, path: &Path) -> ConfigPayload {
+        ConfigPayload {
+            revision: self.revision,
+            projects: self.data.projects.clone(),
+            groups: self.data.groups.clone(),
+            bindings: self.data.bindings.clone(),
+            config_path: path.to_string_lossy().to_string(),
+            error: self.error.clone(),
+        }
+    }
 }
 
 pub struct ConfigManager {
     config_path: PathBuf,
-    data: Arc<Mutex<ProjectsFile>>,
-    last_error: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<ConfigState>>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
 impl ConfigManager {
-    pub fn init(app_handle: AppHandle) -> Result<Self, String> {
-        let config_path = ensure_config_file()?;
-        let initial_content = fs::read_to_string(&config_path)
-            .map_err(|e| format!("读取配置文件失败: {}", e))?;
-
-        let (initial_data, initial_error) = match parse_config_json(&initial_content) {
-            Ok(parsed) => (parsed, None),
-            Err(err) => (ProjectsFile::default(), Some(err)),
-        };
-
-        let data = Arc::new(Mutex::new(initial_data));
-        let last_error = Arc::new(Mutex::new(initial_error));
-
-        let watcher = Self::start_watcher(
-            app_handle,
-            config_path.clone(),
-            Arc::clone(&data),
-            Arc::clone(&last_error),
-        )?;
-
-        Ok(Self {
-            config_path,
-            data,
-            last_error,
-            _watcher: Mutex::new(Some(watcher)),
-        })
+    fn open(app_handle: AppHandle, config_path: PathBuf, workspace: String, on_reload: ConfigReloadCallback) -> Result<Self, String> {
+        let mut initial = ConfigState::default();
+        initial.reload(&config_path);
+        if initial.error.is_some() {
+            logger::error("config", "配置加载失败，已锁定写入");
+        }
+        let state = Arc::new(Mutex::new(initial));
+        let watcher = Self::start_watcher(app_handle, config_path.clone(), Arc::clone(&state), workspace, on_reload)?;
+        Ok(Self { config_path, state, _watcher: Mutex::new(Some(watcher)) })
     }
 
     fn start_watcher(
         app_handle: AppHandle,
         config_path: PathBuf,
-        data: Arc<Mutex<ProjectsFile>>,
-        last_error: Arc<Mutex<Option<String>>>,
+        state: Arc<Mutex<ConfigState>>,
+        workspace: String,
+        on_reload: ConfigReloadCallback,
     ) -> Result<RecommendedWatcher, String> {
         let watch_dir = config_path
             .parent()
@@ -669,106 +829,90 @@ impl ConfigManager {
                 // Debounce bursts of write/rename events
                 while rx.recv_timeout(Duration::from_millis(200)).is_ok() {}
 
-                let mut parsed = Self::read_and_parse(&config_path);
-                if parsed.is_err() {
-                    // Retry once briefly in case an external writer has not finished flushing
-                    thread::sleep(Duration::from_millis(80));
-                    parsed = Self::read_and_parse(&config_path);
+                let Ok(mut guard) = state.lock() else { break };
+                if !guard.reload(&config_path) {
+                    continue;
                 }
-
-                let payload = match parsed {
-                    Ok(new_data) => {
-                        let mut changed = false;
-                        if let Ok(mut guard) = data.lock()
-                            && *guard != new_data
-                        {
-                            *guard = new_data.clone();
-                            changed = true;
-                        }
-                        if let Ok(mut err_guard) = last_error.lock()
-                            && err_guard.is_some()
-                        {
-                            *err_guard = None;
-                            changed = true;
-                        }
-                        if !changed {
-                            continue;
-                        }
-                        ConfigPayload {
-                            projects: new_data.projects,
-                            groups: new_data.groups,
-                            bindings: new_data.bindings,
-                            config_path: config_path.to_string_lossy().to_string(),
-                            error: None,
-                        }
-                    }
-                    Err(err) => {
-                        if let Ok(mut err_guard) = last_error.lock() {
-                            *err_guard = Some(err.clone());
-                        }
-                        let current = data.lock().map(|g| g.clone()).unwrap_or_default();
-                        ConfigPayload {
-                            projects: current.projects,
-                            groups: current.groups,
-                            bindings: current.bindings,
-                            config_path: config_path.to_string_lossy().to_string(),
-                            error: Some(err),
-                        }
-                    }
-                };
-
-                let _ = app_handle.emit("config-updated", payload);
+                if guard.error.is_some() {
+                    drop(guard);
+                    thread::sleep(Duration::from_millis(80));
+                    let Ok(mut retry) = state.lock() else { break };
+                    retry.reload(&config_path);
+                    guard = retry;
+                }
+                let payload = guard.payload(&config_path);
+                let valid = guard.error.is_none().then(|| guard.data.clone());
+                drop(guard);
+                if let Some(data) = valid {
+                    on_reload(&data);
+                }
+                let event = if workspace == "default" { "config-updated".into() } else { format!("config-updated-{workspace}") };
+                let _ = app_handle.emit(&event, payload);
             }
         });
-
         Ok(watcher)
     }
 
-    fn read_and_parse(path: &Path) -> Result<ProjectsFile, String> {
-        let content = fs::read_to_string(path).map_err(|e| format!("读取配置文件失败: {}", e))?;
-        parse_config_json(&content)
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ConfigState>, String> {
+        self.state.lock().map_err(|_| i18n::tr("配置锁异常", "Config lock poisoned").into())
     }
 
-    fn build_payload(&self, data: &ProjectsFile, error: Option<String>) -> ConfigPayload {
-        ConfigPayload {
-            projects: data.projects.clone(),
-            groups: data.groups.clone(),
-            bindings: data.bindings.clone(),
-            config_path: self.config_path.to_string_lossy().to_string(),
-            error,
+    fn snapshot(&self) -> Result<(ProjectsFile, u64), String> {
+        let guard = self.lock()?;
+        if guard.error.is_some() {
+            return Err(i18n::tr("配置只读，请在设置中重新加载或恢复备份", "Read-only. Reload or restore a backup in Settings.").into());
         }
+        Ok((guard.data.clone(), guard.revision))
     }
 
-    fn commit_update(&self, updated: ProjectsFile) -> Result<ConfigPayload, String> {
-        let mut guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-        save_config_atomic(&self.config_path, &updated)?;
-        *guard = updated.clone();
-        drop(guard);
-
-        if let Ok(mut err_guard) = self.last_error.lock() {
-            *err_guard = None;
+    fn commit_update(&self, mut updated: ProjectsFile, revision: u64, restore: bool) -> Result<ConfigPayload, String> {
+        updated.schema_version = Some(CURRENT_SCHEMA_VERSION);
+        let json = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+        let updated = parse_config_json(&json)?;
+        let mut guard = self.lock()?;
+        if guard.revision != revision || (!restore && guard.error.is_some()) {
+            return Err(conflict());
         }
+        storage::save(&self.config_path, guard.original.as_deref(), json.as_bytes(), guard.error.is_none())?;
+        guard.data = updated;
+        guard.original = Some(json.into_bytes());
+        guard.revision += 1;
+        guard.error = None;
+        Ok(guard.payload(&self.config_path))
+    }
 
-        Ok(self.build_payload(&updated, None))
+    pub fn history(&self) -> Result<Vec<String>, String> {
+        let _guard = self.lock()?;
+        storage::list(&self.config_path)
+    }
+
+    pub fn recover(&self, backup: Option<String>, revision: u64) -> Result<ConfigPayload, String> {
+        if let Some(name) = backup {
+            let data = storage::restore_data(&self.config_path, &name)?;
+            return self.commit_update(data, revision, true);
+        }
+        let mut guard = self.lock()?;
+        guard.reload(&self.config_path);
+        Ok(guard.payload(&self.config_path))
     }
 
     pub fn get_payload(&self) -> ConfigPayload {
-        let current = self.data.lock().map(|g| g.clone()).unwrap_or_default();
-        let error = self.last_error.lock().ok().and_then(|g| g.clone());
-        self.build_payload(&current, error)
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).payload(&self.config_path)
     }
 
-    pub fn get_project(&self, id: &str) -> Option<ProjectConfig> {
-        self.data
-            .lock()
-            .ok()
-            .and_then(|g| g.projects.iter().find(|p| p.id == id).cloned())
+    pub fn get_project(&self, id: &str, revision: Option<u64>) -> Result<Option<ProjectConfig>, String> {
+        let state = self.lock()?;
+        if let Some(revision) = revision && (state.error.is_some() || state.revision != revision || fs::read(&self.config_path).ok() != state.original) {
+            return Err(conflict());
+        }
+        Ok(state.data.projects.iter().find(|p| p.id == id).cloned())
     }
 
     pub fn upsert_project(
         &self,
         mut project: ProjectConfig,
         previous_id: Option<&str>,
+        expected_revision: u64,
     ) -> Result<ConfigPayload, String> {
         project.id = project.id.trim().to_string();
         if !project.commands.is_empty() && project.command.trim().is_empty() {
@@ -786,11 +930,9 @@ impl ConfigManager {
         }
         validate_project(&project)?;
 
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
+        if revision != expected_revision { return Err(conflict()); }
         if let Some(ref group_name) = project.group
             && !updated.groups.iter().any(|g| g == group_name)
         {
@@ -815,6 +957,7 @@ impl ConfigManager {
                 updated.projects.push(project);
             }
             for binding in &mut updated.bindings {
+                binding.remap_dependencies(&BTreeMap::from([(old_id.to_owned(), new_id.clone())]));
                 for target in &mut binding.targets {
                     if target.project_id == old_id {
                         target.project_id = new_id.clone();
@@ -827,17 +970,11 @@ impl ConfigManager {
             updated.projects.push(project);
         }
 
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn delete_project(&self, id: &str) -> Result<ConfigPayload, String> {
-        let mut updated = {
-            let guard = self
-                .data
-                .lock()
-                .map_err(|_| i18n::tr("配置锁异常", "Config lock poisoned").to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
         updated.projects.retain(|p| p.id != id);
         for binding in &mut updated.bindings {
@@ -845,7 +982,7 @@ impl ConfigManager {
         }
         updated.bindings.retain(|b| !b.targets.is_empty());
 
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn create_group(&self, name: &str) -> Result<ConfigPayload, String> {
@@ -856,13 +993,7 @@ impl ConfigManager {
             );
         }
 
-        let mut updated = {
-            let guard = self
-                .data
-                .lock()
-                .map_err(|_| i18n::tr("配置锁异常", "Config lock poisoned").to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
         if updated.groups.iter().any(|g| g == trimmed) {
             return Err(if i18n::is_en() {
@@ -873,7 +1004,7 @@ impl ConfigManager {
         }
 
         updated.groups.push(trimmed.to_string());
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn rename_group(&self, old_name: &str, new_name: &str) -> Result<ConfigPayload, String> {
@@ -885,13 +1016,7 @@ impl ConfigManager {
             );
         }
 
-        let mut updated = {
-            let guard = self
-                .data
-                .lock()
-                .map_err(|_| i18n::tr("配置锁异常", "Config lock poisoned").to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
         let Some(pos) = updated.groups.iter().position(|g| g == old_trimmed) else {
             return Err(if i18n::is_en() {
@@ -902,7 +1027,7 @@ impl ConfigManager {
         };
 
         if old_trimmed == new_trimmed {
-            return Ok(self.build_payload(&updated, None));
+            return Ok(self.get_payload());
         }
 
         if updated.groups.iter().any(|g| g == new_trimmed) {
@@ -920,15 +1045,12 @@ impl ConfigManager {
             }
         }
 
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn delete_group(&self, name: &str) -> Result<ConfigPayload, String> {
         let trimmed = name.trim();
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
         updated.groups.retain(|g| g != trimmed);
         for p in &mut updated.projects {
@@ -937,41 +1059,33 @@ impl ConfigManager {
             }
         }
 
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
-    pub fn upsert_binding(&self, binding: LaunchBinding) -> Result<ConfigPayload, String> {
+    pub fn upsert_binding(&self, binding: LaunchBinding, expected_revision: u64) -> Result<ConfigPayload, String> {
         let normalized = validate_and_normalize_binding(binding)?;
 
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
+        if revision != expected_revision { return Err(conflict()); }
         if let Some(existing) = updated.bindings.iter_mut().find(|b| b.id == normalized.id) {
             *existing = normalized;
         } else {
             updated.bindings.push(normalized);
         }
 
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn delete_binding(&self, id: &str) -> Result<ConfigPayload, String> {
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
 
         updated.bindings.retain(|b| b.id != id);
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn reorder_projects(&self, ordered_ids: &[String]) -> Result<ConfigPayload, String> {
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
         let mut remaining = std::mem::take(&mut updated.projects);
         let mut reordered = Vec::with_capacity(remaining.len());
         for id in ordered_ids {
@@ -981,14 +1095,11 @@ impl ConfigManager {
         }
         reordered.extend(remaining);
         updated.projects = reordered;
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn reorder_groups(&self, ordered_names: &[String]) -> Result<ConfigPayload, String> {
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
         let mut remaining = std::mem::take(&mut updated.groups);
         let mut reordered = Vec::with_capacity(remaining.len());
         for name in ordered_names {
@@ -998,14 +1109,11 @@ impl ConfigManager {
         }
         reordered.extend(remaining);
         updated.groups = reordered;
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
     pub fn reorder_bindings(&self, ordered_ids: &[String]) -> Result<ConfigPayload, String> {
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
+        let (mut updated, revision) = self.snapshot()?;
         let mut remaining = std::mem::take(&mut updated.bindings);
         let mut reordered = Vec::with_capacity(remaining.len());
         for id in ordered_ids {
@@ -1015,47 +1123,113 @@ impl ConfigManager {
         }
         reordered.extend(remaining);
         updated.bindings = reordered;
-        self.commit_update(updated)
+        self.commit_update(updated, revision, false)
     }
 
-    pub fn export_json(&self) -> Result<String, String> {
-        let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-        serde_json::to_string_pretty(&*guard).map_err(|e| format!("序列化配置失败: {}", e))
+    pub fn export_json(&self, include_env: bool) -> Result<String, String> {
+        export_projects_json(&self.snapshot()?.0, include_env)
     }
 
-    pub fn import_json(&self, raw: &str, replace: bool) -> Result<ConfigPayload, String> {
-        let imported = parse_config_json(raw)?;
-        if replace {
-            return self.commit_update(imported);
-        }
-
-        let mut updated = {
-            let guard = self.data.lock().map_err(|_| "配置锁异常".to_string())?;
-            guard.clone()
-        };
-
-        for g in imported.groups {
-            if !updated.groups.iter().any(|existing| existing == &g) {
-                updated.groups.push(g);
-            }
-        }
-        for p in imported.projects {
-            if let Some(existing) = updated.projects.iter_mut().find(|item| item.id == p.id) {
-                *existing = p;
-            } else {
-                updated.projects.push(p);
-            }
-        }
-        for b in imported.bindings {
-            if let Some(existing) = updated.bindings.iter_mut().find(|item| item.id == b.id) {
-                *existing = b;
-            } else {
-                updated.bindings.push(b);
-            }
-        }
-
-        self.commit_update(updated)
+    pub fn plan(&self, raw: &str, replace: bool, options: &ImportOptions) -> Result<ImportPlan, String> {
+        let (current, revision) = self.snapshot()?;
+        Ok(merge::prepare(current, raw, replace, false, options, revision)?.1)
     }
+
+    pub fn import_json(
+        &self,
+        raw: &str,
+        replace: bool,
+        strip_auto_start: bool,
+        options: ImportOptions,
+    ) -> Result<ConfigPayload, String> {
+        let (current, revision) = self.snapshot()?;
+        if options.revision.is_some_and(|v| v != revision) {
+            return Err(conflict());
+        }
+        let (updated, _) = merge::prepare(current, raw, replace, strip_auto_start, &options, revision)?;
+        self.commit_update(updated, revision, false)
+    }
+}
+
+pub fn export_projects_json(data: &ProjectsFile, include_env: bool) -> Result<String, String> {
+    let mut exported = data.clone();
+    exported.schema_version = Some(CURRENT_SCHEMA_VERSION);
+    if !include_env {
+        for p in &mut exported.projects {
+            p.env.clear();
+            for cmd in &mut p.commands {
+                cmd.env.clear();
+            }
+        }
+    }
+    serde_json::to_string_pretty(&exported).map_err(|e| format!("序列化配置失败: {}", e))
+}
+
+pub fn build_import_preview(file_path: String, raw_json: String) -> Result<ImportPreview, String> {
+    let parsed = parse_config_json(&raw_json)?;
+    let mut items = Vec::new();
+    let mut auto_start_count = 0usize;
+    let mut env_var_count = 0usize;
+
+    for p in &parsed.projects {
+        env_var_count += p.env.len();
+        if p.commands.is_empty() {
+            if p.auto_start {
+                auto_start_count += 1;
+            }
+            items.push(ImportPreviewItem {
+                project_id: p.id.clone(),
+                project_name: p.name.clone(),
+                command_id: None,
+                command_name: None,
+                command: p.command.clone(),
+                cwd: p.cwd.clone(),
+                auto_start: p.auto_start,
+                env_count: p.env.len(),
+            });
+        } else {
+            for cmd in &p.commands {
+                env_var_count += cmd.env.len();
+                let item_auto_start = p.auto_start || cmd.auto_start;
+                if item_auto_start {
+                    auto_start_count += 1;
+                }
+                let resolved = p.resolve_command(Some(&cmd.id))?;
+                items.push(ImportPreviewItem {
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                    command_id: Some(cmd.id.clone()),
+                    command_name: Some(cmd.name.clone()),
+                    command: resolved.command,
+                    cwd: resolved.cwd,
+                    auto_start: item_auto_start,
+                    env_count: resolved.env.len(),
+                });
+            }
+        }
+    }
+
+    for b in &parsed.bindings {
+        if b.auto_start {
+            auto_start_count += 1;
+        }
+    }
+
+    Ok(ImportPreview {
+        file_path,
+        raw_json,
+        project_count: parsed.projects.len(),
+        group_count: parsed.groups.len(),
+        binding_count: parsed.bindings.len(),
+        auto_start_count,
+        env_var_count,
+        items,
+    })
+}
+
+#[cfg(test)]
+fn apply_import_to_file(current: ProjectsFile, raw: &str, replace: bool, strip: bool) -> Result<ProjectsFile, String> {
+    Ok(merge::prepare(current, raw, replace, strip, &ImportOptions::default(), 0)?.0)
 }
 
 #[cfg(test)]
@@ -1197,6 +1371,8 @@ mod tests {
                 ("PORT".to_string(), "5173".to_string()),
             ]),
             auto_start: false,
+            health: None,
+            retry: None,
             mode: RunMode::Service,
         };
         let res = single.resolve_command(None).unwrap();
@@ -1218,6 +1394,8 @@ mod tests {
                 ("PORT".to_string(), "3000".to_string()),
             ]),
             auto_start: false,
+            health: None,
+            retry: None,
             mode: RunMode::Service,
             commands: vec![
                 ProjectCommand {
@@ -1229,6 +1407,8 @@ mod tests {
                     url: None,
                     env: BTreeMap::from([("PORT".to_string(), "8080".to_string())]),
                     auto_start: true,
+                    health: None,
+                    retry: None,
                     mode: None,
                 },
             ],
@@ -1417,5 +1597,98 @@ mod tests {
             parsed.projects[1].resolve_command(Some("gui")).unwrap().mode,
             RunMode::Launcher
         );
+    }
+
+    #[test]
+    fn migrates_legacy_schema_version_and_rejects_future_version() {
+        let legacy = r#"{ "projects": [ { "id": "a", "name": "A", "cwd": "D:/a", "command": "npm dev" } ] }"#;
+        let parsed = parse_config_json(legacy).expect("legacy should migrate to v1");
+        assert_eq!(parsed.schema_version, Some(CURRENT_SCHEMA_VERSION));
+
+        let future = r#"{ "schemaVersion": 999, "projects": [] }"#;
+        assert!(parse_config_json(future).is_err());
+    }
+
+    #[test]
+    fn export_excludes_env_by_default_and_import_strips_auto_start() {
+        let raw = r#"{
+            "projects": [
+                {
+                    "id": "svc",
+                    "name": "Service",
+                    "cwd": "D:/svc",
+                    "command": "npm run dev",
+                    "autoStart": true,
+                    "env": { "API_SECRET": "top-secret" },
+                    "commands": [
+                        {
+                            "id": "worker",
+                            "name": "Worker",
+                            "command": "node worker.js",
+                            "autoStart": true,
+                            "env": { "WORKER_TOKEN": "tok" }
+                        }
+                    ]
+                }
+            ],
+            "bindings": [
+                { "id": "b1", "name": "All", "autoStart": true, "targets": [{ "projectId": "svc", "commandId": "worker" }] }
+            ]
+        }"#;
+
+        let parsed = parse_config_json(raw).expect("valid config");
+        let redacted = export_projects_json(&parsed, false).expect("redacted export");
+        assert!(!redacted.contains("top-secret"));
+        assert!(!redacted.contains("tok"));
+        assert!(redacted.contains("\"schemaVersion\": 1"));
+
+        let with_env = export_projects_json(&parsed, true).expect("full export");
+        assert!(with_env.contains("top-secret"));
+        assert!(with_env.contains("tok"));
+
+        let preview = build_import_preview("backup.json".to_string(), raw.to_string()).expect("preview");
+        assert_eq!(preview.auto_start_count, 2);
+        assert_eq!(preview.env_var_count, 2);
+        assert_eq!(preview.items.len(), 1);
+        assert!(preview.items[0].auto_start);
+
+        let imported = apply_import_to_file(ProjectsFile::default(), raw, true, true).expect("import");
+        assert!(!imported.projects[0].auto_start);
+        assert!(!imported.projects[0].commands[0].auto_start);
+        assert!(!imported.bindings[0].auto_start);
+    }
+
+    #[test]
+    fn merge_preserves_env_and_blocks_inherited_auto_start() {
+        let current = parse_config_json(r#"{"projects":[{"id":"p","name":"p","cwd":".","env":{"A":"1"},"commands":[{"id":"c","name":"c","command":"old","env":{"B":"1"}}]}],"bindings":[{"id":"b","name":"b","autoStart":true,"targets":[{"projectId":"p"}]}]}"#).unwrap();
+        let raw = r#"{"projects":[{"id":"p","name":"p","cwd":".","commands":[{"id":"c","name":"c","command":"new"}]}]}"#;
+        let merged = apply_import_to_file(current, raw, false, true).unwrap();
+        assert_eq!(merged.projects[0].env.len(), 1);
+        assert_eq!(merged.projects[0].commands[0].env.len(), 1);
+        assert!(!merged.bindings[0].auto_start);
+    }
+
+    #[test]
+    fn collects_valid_session_keys_for_single_and_multi_command_projects() {
+        let json = r#"{
+            "projects": [
+                { "id": "single", "name": "Single", "cwd": "D:/s", "command": "npm dev" },
+                {
+                    "id": "multi",
+                    "name": "Multi",
+                    "cwd": "D:/m",
+                    "commands": [
+                        { "id": "web", "name": "Web", "command": "npm dev" },
+                        { "id": "api", "name": "API", "command": "cargo run" }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_config_json(json).expect("valid");
+        let keys = collect_valid_session_keys(&parsed.projects);
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains("single"));
+        assert!(keys.contains("multi::web"));
+        assert!(keys.contains("multi::api"));
     }
 }

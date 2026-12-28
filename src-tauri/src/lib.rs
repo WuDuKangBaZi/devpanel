@@ -1,12 +1,14 @@
 mod commands;
 mod config;
+mod ports;
 mod detector;
 mod env_file;
 mod i18n;
+mod logger;
 mod memory_monitor;
 mod pty_manager;
 
-use config::ConfigManager;
+use config::workspaces;
 use i18n::TrayMenuState;
 use pty_manager::PtyManager;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,8 +67,10 @@ fn shutdown_gracefully(app: &AppHandle) {
         return;
     }
 
+    let _ = app.emit("app-shutdown", ());
     let app_clone = app.clone();
     thread::spawn(move || {
+        logger::info("app", "Graceful shutdown requested; stopping all active sessions");
         let pty = app_clone.state::<PtyManager>();
         pty.stop_all_projects(&app_clone);
         app_clone.exit(0);
@@ -88,12 +92,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let config_manager =
-                ConfigManager::init(app.handle().clone()).map_err(std::io::Error::other)?;
+            logger::init();
             let pty_manager = PtyManager::new();
-
-            app.manage(config_manager);
             app.manage(pty_manager);
+
+            app.manage(workspaces::Workspaces::init(app.handle().clone()).map_err(std::io::Error::other)?);
             app.manage(ExitGuard(AtomicBool::new(false)));
             app.manage(CloseToTray(AtomicBool::new(true)));
             app.manage(ShutdownStarted(AtomicBool::new(false)));
@@ -162,7 +165,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             env_file::import_env_file,
             env_file::export_env_file,
+            workspaces::workspace_catalog,
+            workspaces::update_workspace,
             commands::get_config,
+            commands::list_config_history,
+            commands::recover_config,
+            commands::plan_import_config,
             commands::save_project,
             commands::delete_project,
             commands::create_group,
@@ -174,10 +182,14 @@ pub fn run() {
             commands::reorder_groups,
             commands::reorder_bindings,
             commands::export_config_file,
+            commands::preview_import_config_file,
+            commands::apply_import_config,
             commands::import_config_file,
             commands::export_log_file,
+            commands::get_readiness,
             commands::get_all_statuses,
             commands::get_detected_urls,
+            commands::get_session_snapshots,
             commands::set_pty_subscription,
             commands::start_project,
             commands::stop_project,
@@ -198,8 +210,11 @@ pub fn run() {
             commands::set_close_to_tray,
             commands::set_locale,
             commands::get_platform,
+            commands::diagnose_port,
             commands::check_port_in_use,
             commands::get_memory_snapshot,
+            commands::log_frontend_event,
+            commands::open_logs_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useWorkspace } from "./useWorkspace";
 import type {
   MemoryHistoryPoint,
   MemorySnapshot,
@@ -35,6 +35,7 @@ export function useMemoryMonitor({
   activeSessionSignature = "",
   visible = true,
 }: UseMemoryMonitorOptions) {
+  const { invoke } = useWorkspace();
   const [snapshot, setSnapshot] = useState<MemorySnapshot | null>(null);
   const [history, setHistory] = useState<MemoryHistoryPoint[]>([]);
   const [sessionHistory, setSessionHistory] = useState<

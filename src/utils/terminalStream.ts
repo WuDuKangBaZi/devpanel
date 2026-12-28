@@ -6,14 +6,15 @@ export function recentTerminals(previous: string[], valid: Set<string>, active: 
     ? previous : kept;
 }
 
-interface Chunk { seq: number; bytes: Uint8Array }
+interface Chunk { seq: number; bytes: Uint8Array; at?: number; marks?: [number, number][] }
 
 export function attachStream(
   cursor: { current: number },
   subscribe: (cb: (data: Chunk) => void) => () => void,
   history: (since: number) => Promise<Chunk>,
-  write: (bytes: Uint8Array) => void,
-  reset: () => void
+  write: (bytes: Uint8Array, at?: number) => void,
+  reset: () => void,
+  timestamps = false
 ) {
   let closed = false;
   let loading = true;
@@ -31,7 +32,16 @@ export function attachStream(
       reset();
     }
     const tail = chunk.bytes.subarray(Math.max(0, cursor.current - start));
-    if (tail.length) write(tail);
+    let offset = 0;
+    if (timestamps && chunk.marks) {
+      for (const [seq, at] of chunk.marks) {
+        const end = seq - (chunk.seq - tail.length);
+        if (end <= offset || end > tail.length) continue;
+        write(tail.subarray(offset, end), at);
+        offset = end;
+      }
+    }
+    if (tail.length > offset) write(tail.subarray(offset), chunk.at);
     cursor.current = chunk.seq;
   }
 

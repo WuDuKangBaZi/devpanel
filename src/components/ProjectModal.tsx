@@ -18,8 +18,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { HealthFields, RetryFields } from "./ServiceTools";
 import { useI18n } from "../i18n";
 import type {
+  HealthCheck,
+  RetryPolicy,
   DetectedProject,
   ProjectCommand,
   ProjectConfig,
@@ -54,6 +57,8 @@ interface CommandDraft {
   envRows: EnvRow[];
   autoStart: boolean;
   mode: RunMode;
+  health?: HealthCheck;
+  retry?: RetryPolicy;
   showAdvanced: boolean;
 }
 
@@ -365,6 +370,8 @@ export function ProjectModal({
   const [commands, setCommands] = useState<CommandDraft[]>([]);
   const [envRows, setEnvRows] = useState<EnvRow[]>([]);
   const [autoStart, setAutoStart] = useState(false);
+  const [retry, setRetry] = useState<RetryPolicy>();
+  const [health, setHealth] = useState<HealthCheck>();
   const [mode, setMode] = useState<RunMode>("service");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -439,6 +446,8 @@ export function ProjectModal({
             shell: cmd.shell ?? "",
             envRows: cmdEnvRows,
             autoStart: Boolean(cmd.autoStart),
+            retry: cmd.retry,
+            health: cmd.health,
             mode: cmd.mode ?? source.mode ?? "service",
             showAdvanced: cmdEnvRows.length > 0 || Boolean(cmd.autoStart),
           };
@@ -447,6 +456,8 @@ export function ProjectModal({
       const rootEnvRows = recordToEnvRows(source.env);
       setEnvRows(rootEnvRows);
       setAutoStart(isClone ? false : Boolean(source.autoStart));
+      setRetry(source.retry);
+      setHealth(source.health);
       setMode(source.mode ?? "service");
       setShowAdvanced(rootEnvRows.length > 0 || Boolean(!isClone && source.autoStart));
       setHasChosenDir(true);
@@ -463,6 +474,8 @@ export function ProjectModal({
       setCommands([]);
       setEnvRows([]);
       setAutoStart(false);
+      setRetry(undefined);
+      setHealth(undefined);
       setMode("service");
       setShowAdvanced(false);
       setHasChosenDir(false);
@@ -702,6 +715,8 @@ export function ProjectModal({
           shell: draft.shell.trim() || undefined,
           env: envRowsToRecord(draft.envRows),
           autoStart: draft.autoStart || undefined,
+          retry: draft.retry,
+          health: draft.health,
           mode: draft.mode === "launcher" ? "launcher" : undefined,
         });
       }
@@ -728,6 +743,8 @@ export function ProjectModal({
           commands: finalCommands,
           env: envRowsToRecord(envRows),
           autoStart: autoStart || undefined,
+          retry,
+          health,
           mode: !isMulti && mode === "launcher" ? "launcher" : undefined,
         },
         editingProject?.id
@@ -1134,6 +1151,8 @@ export function ProjectModal({
                       type="button"
                       onClick={() => {
                         setCommand(commands[0].command);
+                        setRetry(commands[0].retry ?? retry);
+                        setHealth(commands[0].health ?? health);
                         setMode(commands[0].mode);
                         setCommands([]);
                       }}
@@ -1324,6 +1343,10 @@ export function ProjectModal({
                       />
                     </div>
 
+                    {draft.mode === "service" && <RetryFields child value={draft.retry}
+                      change={retry => handleUpdateCommandRow(draft._uid, { retry })}/>}
+                    {draft.mode === "service" && <HealthFields value={draft.health}
+                      change={health => handleUpdateCommandRow(draft._uid, { health })}/>}
                     {draft.showAdvanced && (
                       <div className="space-y-2 border-t border-[var(--dp-border-subtle)] pt-2">
                         <label className="flex cursor-pointer items-center gap-2 text-[11px] text-[var(--dp-fg-secondary)]">
@@ -1515,6 +1538,8 @@ export function ProjectModal({
             )}
           </div>
 
+          {(commands.length > 0 || mode === "service") && <RetryFields value={retry} change={setRetry}/>}
+          {(commands.length > 0 || mode === "service") && <HealthFields value={health} change={setHealth}/>}
           {/* Collapsible Environment Variables & Auto-start */}
           <div className="rounded-lg border border-[var(--dp-border)] bg-[var(--dp-surface)]/50">
             <button

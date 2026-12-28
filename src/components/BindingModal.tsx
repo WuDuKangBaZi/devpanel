@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Check, X, Zap } from "lucide-react";
+import { dependencyPlan } from "../utils/dependencyPlan";
 import { useI18n } from "../i18n";
 import type {
   BindingTarget,
@@ -48,6 +49,10 @@ export function BindingModal({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [graph, setGraph] = useState(false);
+  const [edges, setEdges] = useState<Record<string, string[]>>({});
+  const [independent, setIndependent] = useState(false);
+  const [waitMs, setWaitMs] = useState(60000);
   const [sequential, setSequential] = useState(false);
   const [delayMs, setDelayMs] = useState(1000);
   const [autoStart, setAutoStart] = useState(false);
@@ -90,11 +95,15 @@ export function BindingModal({
 
   useEffect(() => {
     if (!isOpen) return;
+    setGraph(!!editingBinding?.dependencies);
+    setEdges(editingBinding?.dependencies ?? {});
+    setIndependent(!!editingBinding?.continueIndependent);
+    setWaitMs(editingBinding?.waitMs ?? 60000);
     if (editingBinding) {
       setName(editingBinding.name);
       setDescription(editingBinding.description ?? "");
       const keys = editingBinding.targets.map((t) =>
-        makeSessionKey(t.projectId, t.commandId)
+        makeSessionKey(t.projectId, t.commandId || projects.find(p => p.id === t.projectId)?.commands?.[0]?.id)
       );
       setSelectedKeys(Array.from(new Set(keys)));
       setSequential(Boolean(editingBinding.sequential));
@@ -203,6 +212,16 @@ export function BindingModal({
       return;
     }
 
+    const dependencies = graph ? Object.fromEntries(selectedKeys.map(key => [key, edges[key] ?? []])) : undefined;
+    if (dependencies) {
+      try {
+        if (targets.length !== selectedKeys.length) throw Error(m.service.missing);
+        dependencyPlan(selectedKeys, dependencies);
+      } catch (error) {
+        setError(m.service.invalid + " · " + String(error));
+        return;
+      }
+    }
     const bindingId = editingBinding
       ? editingBinding.id
       : makeUniqueId(
@@ -219,8 +238,11 @@ export function BindingModal({
         name: trimmedName,
         description: description.trim() || undefined,
         targets,
-        sequential: sequential || undefined,
-        delayMs: sequential ? Math.max(0, Math.round(delayMs)) : undefined,
+        dependencies,
+        waitMs: graph ? Math.max(100, Math.min(3600000, Math.round(waitMs))) : undefined,
+        continueIndependent: graph && independent || undefined,
+        sequential: !graph && sequential || undefined,
+        delayMs: !graph && sequential ? Math.max(0, Math.round(delayMs)) : undefined,
         autoStart: autoStart || undefined,
       });
       onClose();
@@ -465,14 +487,15 @@ export function BindingModal({
             <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--dp-fg)]">
               <input
                 type="checkbox"
-                checked={sequential}
+                disabled={graph}
+                checked={!graph && sequential}
                 onChange={(e) => setSequential(e.target.checked)}
                 className="h-3.5 w-3.5 rounded border-[var(--dp-border-strong)] accent-[var(--dp-accent)]"
               />
               {m.bindingModal.sequentialLabel}
             </label>
 
-            {sequential && (
+            {!graph && sequential && (
               <div className="flex items-center gap-1.5">
                 <span className="text-[11px] text-[var(--dp-fg-muted)]">
                   {m.bindingModal.delayLabel}
@@ -504,7 +527,36 @@ export function BindingModal({
             {m.bindingModal.autoStartLabel}
           </label>
 
-          {sequential && selectedKeys.length >= 2 && (
+          <label className="flex items-center gap-2 text-xs">
+            <input type="checkbox" checked={graph} onChange={e => setGraph(e.target.checked)}/>
+            {m.service.graph}
+          </label>
+          {graph && <div className="space-y-2 border-t border-[var(--dp-border)] pt-2 text-xs">
+            <p className="text-[var(--dp-fg-muted)]">{m.service.defaultCheck}</p>
+            <label className="flex items-center gap-2">{m.service.wait}
+              <input type="number" className={INPUT_CLASS + " max-w-28"} value={waitMs}
+                onChange={e => setWaitMs(Number(e.target.value))}/>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={independent} onChange={e => setIndependent(e.target.checked)}/>
+              {m.service.independent}
+            </label>
+            {selectedKeys.map(key => <div className="space-y-1.5 rounded bg-[var(--dp-bg)] p-2" key={key}>
+              <strong>{keyToLabelMap.get(key) ?? key}</strong> · {m.service.requires}
+              <div className="flex flex-wrap gap-2">
+                {[...new Set([...selectedKeys, ...(edges[key] ?? [])])].filter(d => d !== key).map(d =>
+                  <label key={d} className="flex items-center gap-1">
+                    <input type="checkbox" checked={!!edges[key]?.includes(d)} onChange={e => {
+                      const current = edges[key] ?? [];
+                      setEdges({ ...edges, [key]: e.target.checked ? [...current, d] : current.filter(x => x !== d) });
+                    }}/>
+                    {keyToLabelMap.get(d) ?? d}{!selectedKeys.includes(d) && " · " + m.service.missing}
+                  </label>)}
+              </div>
+            </div>)}
+          </div>}
+
+          {!graph && sequential && selectedKeys.length >= 2 && (
             <div className="space-y-1 border-t border-[var(--dp-border-subtle)] pt-2">
               <div className="text-[10px] font-medium text-[var(--dp-fg-muted)]">
                 {m.bindingModal.orderHeader}

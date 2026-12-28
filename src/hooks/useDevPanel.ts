@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useWorkspace } from "./useWorkspace";
 import { listen } from "@tauri-apps/api/event";
 import { zhCN, type Messages } from "../i18n/zh-CN";
 import type {
@@ -7,143 +7,67 @@ import type {
   LaunchBinding,
   ProjectConfig,
   ProjectStatus,
-  PtyHistoryPayload,
   PtyOutputEvent,
   PtyStatusEvent,
   PtyUrlEvent,
+  SessionConfigSnapshot,
   TerminalSize,
 } from "../types/project";
+import { getProjectSessionKeys, makeSessionKey, resolveBindingTargets } from "../utils/projectCommands";
 import {
-  isActiveStatus,
-  isStartableStatus,
-  makeSessionKey,
-  resolveBindingTargets,
-} from "../utils/projectCommands";
+  base64ToBytes,
+  DEFAULT_SIZE,
+  findSessionLabel,
+  getErrorMessage,
+  pruneRecordByProjectId,
+  readStoredSelectedCommands,
+  readStoredSelectedId,
+  SELECTED_COMMANDS_KEY,
+  SELECTED_PROJECT_KEY,
+  type LaunchTargetItem,
+  type OutputChunk,
+  type OutputListener,
+  type ToastMessage,
+  type UseDevPanelOptions,
+} from "./devPanel/helpers";
+import { RetryQueue, type RetryState } from "../utils/retryQueue";
+import { useConfigActions } from "./devPanel/useConfigActions";
+import { usePtyLifecycle } from "./devPanel/usePtyLifecycle";
+import { useToasts } from "./devPanel/useToasts";
 
-export interface ToastMessage {
-  id: number;
-  type: "error" | "info" | "success";
-  message: string;
-}
-
-export interface OutputChunk {
-  bytes: Uint8Array;
-  seq: number;
-}
-
-type OutputListener = (chunk: OutputChunk) => void;
-
-interface LaunchTargetItem {
-  projectId: string;
-  commandId: string | null;
-  sessionKey: string;
-  label: string;
-}
-
-export interface UseDevPanelOptions {
-  defaultShell?: string;
-  notifyOnCrash?: boolean;
-  messages?: Messages;
-}
-
-const DEFAULT_SIZE: TerminalSize = { cols: 120, rows: 32 };
-const SELECTED_PROJECT_KEY = "devpanel-selected-project";
-const SELECTED_COMMANDS_KEY = "devpanel-selected-commands";
-
-function readStoredSelectedId(): string | null {
-  try {
-    return window.localStorage.getItem(SELECTED_PROJECT_KEY) || null;
-  } catch {
-    return null;
-  }
-}
-
-function readStoredSelectedCommands(): Record<string, string> {
-  try {
-    const raw = window.localStorage.getItem(SELECTED_COMMANDS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function base64ToBytes(base64: string): Uint8Array {
-  if (!base64) return new Uint8Array(0);
-  const fromBase64 = (
-    Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }
-  ).fromBase64;
-  if (typeof fromBase64 === "function") {
-    return fromBase64(base64);
-  }
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-function getErrorMessage(err: unknown): string {
-  if (typeof err === "string") return err;
-  if (err && typeof err === "object" && "message" in err) {
-    return String((err as { message: unknown }).message);
-  }
-  return String(err);
-}
-
-function findSessionLabel(sessionKey: string, projects: ProjectConfig[]): string {
-  const sepIdx = sessionKey.indexOf("::");
-  if (sepIdx > 0) {
-    const projectId = sessionKey.slice(0, sepIdx);
-    const commandId = sessionKey.slice(sepIdx + 2);
-    const project = projects.find((p) => p.id === projectId);
-    const cmd = project?.commands?.find((c) => c.id === commandId);
-    if (project && cmd) return `${project.name} · ${cmd.name}`;
-    if (project) return project.name;
-  }
-  return projects.find((p) => p.id === sessionKey)?.name ?? sessionKey;
-}
-
-function pruneRecordByProjectId<T>(
-  record: Record<string, T>,
-  projectId: string
-): Record<string, T> {
-  const prefix = `${projectId}::`;
-  let changed = false;
-  const next: Record<string, T> = {};
-  for (const [k, v] of Object.entries(record)) {
-    if (k === projectId || k.startsWith(prefix)) {
-      changed = true;
-    } else {
-      next[k] = v;
-    }
-  }
-  return changed ? next : record;
-}
+export type { OutputChunk, ToastMessage, UseDevPanelOptions };
 
 export function useDevPanel(options: UseDevPanelOptions = {}) {
+  const { invoke, space, scope, local } = useWorkspace();
   const [projects, setProjects] = useState<ProjectConfig[]>([]);
   const [groups, setGroups] = useState<string[]>([]);
   const [bindings, setBindings] = useState<LaunchBinding[]>([]);
   const [configPath, setConfigPath] = useState<string>("");
+  const revision = useRef(0);
   const [configError, setConfigError] = useState<string | null>(null);
-  const [statuses, setStatuses] = useState<Record<string, ProjectStatus>>({});
+  const [statuses, renderStatuses] = useState<Record<string, ProjectStatus>>({});
   const [exitCodes, setExitCodes] = useState<Record<string, number | null>>({});
   const [detectedUrls, setDetectedUrls] = useState<Record<string, string>>({});
+  const [sessionSnapshots, setSessionSnapshots] = useState<
+    Record<string, SessionConfigSnapshot>
+  >({});
   const [selectedId, setSelectedId] = useState<string | null>(
-    readStoredSelectedId
+    () => readStoredSelectedId(scope(SELECTED_PROJECT_KEY))
   );
   const [selectedCommandByProject, setSelectedCommandByProject] = useState<
     Record<string, string>
-  >(readStoredSelectedCommands);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  >(() => readStoredSelectedCommands(scope(SELECTED_COMMANDS_KEY)));
+
+  const { toasts, pushToast, dismissToast } = useToasts();
 
   const outputListenersRef = useRef<Map<string, Set<OutputListener>>>(new Map());
   const terminalSizesRef = useRef<Map<string, TerminalSize>>(new Map());
   const statusesRef = useRef<Record<string, ProjectStatus>>({});
-  statusesRef.current = statuses;
+  const setStatuses = useCallback((update: React.SetStateAction<Record<string, ProjectStatus>>) => {
+    const next = typeof update === "function" ? update(statusesRef.current) : update;
+    statusesRef.current = next;
+    renderStatuses(next);
+  }, []);
   const projectsRef = useRef<ProjectConfig[]>([]);
   projectsRef.current = projects;
   const defaultShellRef = useRef<string | undefined>(options.defaultShell);
@@ -153,15 +77,18 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
   const mRef = useRef<Messages>(options.messages ?? zhCN);
   mRef.current = options.messages ?? zhCN;
   const manualStopKeysRef = useRef<Set<string>>(new Set());
-  const autoStartedRef = useRef(false);
-  const toastIdRef = useRef(0);
+  const [retryStates, setRetryStates] = useState<Record<string, RetryState>>({});
+  const [retries] = useState(() => new RetryQueue(setRetryStates));
+  const armed = useRef(new Set<string>());
+  const readOnly = useRef(true);
+  const autoStartedRef = useRef(options.startup === false);
 
   useEffect(() => {
     try {
       if (selectedId) {
-        window.localStorage.setItem(SELECTED_PROJECT_KEY, selectedId);
+        window.localStorage.setItem(scope(SELECTED_PROJECT_KEY), selectedId);
       } else {
-        window.localStorage.removeItem(SELECTED_PROJECT_KEY);
+        window.localStorage.removeItem(scope(SELECTED_PROJECT_KEY));
       }
     } catch {
       // Ignore storage errors
@@ -171,7 +98,7 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        SELECTED_COMMANDS_KEY,
+        scope(SELECTED_COMMANDS_KEY),
         JSON.stringify(selectedCommandByProject)
       );
     } catch {
@@ -179,27 +106,17 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
     }
   }, [selectedCommandByProject]);
 
-  const pushToast = useCallback(
-    (message: string, type: ToastMessage["type"] = "error") => {
-      const id = ++toastIdRef.current;
-      setToasts((prev) => [...prev.slice(-3), { id, type, message }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((item) => item.id !== id));
-      }, 4500);
-    },
-    []
-  );
-
-  const dismissToast = useCallback((id: number) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+  const subscriptions = useRef(new Map<string, Promise<void>>());
+  const setPtySubscription = useCallback((id: string, subscribed: boolean) => {
+    const map = subscriptions.current;
+    const task = (map.get(id) ?? Promise.resolve()).catch(() => {}).then(() =>
+      invoke<void>("set_pty_subscription", { id, subscribed }));
+    map.set(id, task);
+    void task.catch(() => {}).finally(() => {
+      if (!subscribed && map.get(id) === task) map.delete(id);
+    });
+    return task;
   }, []);
-
-  const setPtySubscription = useCallback(
-    (id: string, subscribed: boolean) => {
-      invoke("set_pty_subscription", { id, subscribed }).catch(() => {});
-    },
-    []
-  );
 
   const subscribeOutput = useCallback((id: string, cb: OutputListener) => {
     const map = outputListenersRef.current;
@@ -211,7 +128,7 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
     const firstSubscriber = set.size === 0;
     set.add(cb);
     if (firstSubscriber) {
-      invoke("set_pty_subscription", { id, subscribed: true }).catch(() => {});
+      setPtySubscription(id, true);
     }
     return () => {
       const current = map.get(id);
@@ -219,12 +136,10 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
       current.delete(cb);
       if (current.size === 0) {
         map.delete(id);
-        invoke("set_pty_subscription", { id, subscribed: false }).catch(
-          () => {}
-        );
+        setPtySubscription(id, false);
       }
     };
-  }, []);
+  }, [setPtySubscription]);
 
   const reportTerminalSize = useCallback(
     (id: string, size: TerminalSize) => {
@@ -237,7 +152,41 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
     return terminalSizesRef.current.get(id) ?? DEFAULT_SIZE;
   }, []);
 
+  const ptyLifecycle = usePtyLifecycle({
+    retries,
+    mRef,
+    defaultShellRef,
+    projectsRef,
+    statusesRef,
+    manualStopKeysRef,
+    getTerminalSize,
+    setStatuses,
+    setExitCodes,
+    setSelectedId,
+    setSelectedCommandByProject,
+    pushToast,
+  });
+
+  const bindingsRef = useRef<LaunchBinding[]>([]);
   const applyConfigPayload = useCallback((payload: ConfigPayload) => {
+    if (payload.revision < revision.current) return;
+    const unchanged = new Set<string>();
+    for (const p of payload.projects) {
+      const previous = projectsRef.current.find(item => item.id === p.id);
+      if (!payload.error && previous && JSON.stringify(previous) === JSON.stringify(p)) {
+        getProjectSessionKeys(p).forEach(key => unchanged.add(key));
+      }
+    }
+    // 同 ID 导入、删除或更换命令后，旧进程不得按新配置自行拉起。
+    const unchangedBindings = new Set(payload.bindings.filter(b => !payload.error &&
+      bindingsRef.current.some(old => b.id === old.id && JSON.stringify(old) === JSON.stringify(b))).map(b => b.id));
+    bindingsRef.current = payload.bindings;
+    ptyLifecycle.invalidate(key => !unchanged.has(key), unchangedBindings);
+    retries.cancel(key => !unchanged.has(key));
+    for (const key of armed.current) if (!unchanged.has(key)) armed.current.delete(key);
+    readOnly.current = !!payload.error;
+    revision.current = payload.revision;
+    projectsRef.current = payload.projects;
     setProjects(payload.projects);
     setGroups(payload.groups ?? []);
     setBindings(payload.bindings ?? []);
@@ -247,172 +196,89 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
       if (prev && payload.projects.some((p) => p.id === prev)) return prev;
       return payload.projects[0]?.id ?? null;
     });
+    const validKeys = new Set(payload.projects.flatMap(getProjectSessionKeys));
+    setSessionSnapshots((prev) => {
+      let changed = false;
+      const next: Record<string, SessionConfigSnapshot> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (validKeys.has(k)) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
-  const launchTargetsBatch = useCallback(
-    async (targets: LaunchTargetItem[], selectFirst = true) => {
-      const stoppedTargets = targets.filter((t) =>
-        isStartableStatus(statusesRef.current[t.sessionKey] ?? "stopped")
-      );
-      if (stoppedTargets.length === 0) return 0;
-
-      if (selectFirst) {
-        const first = stoppedTargets[0];
-        setSelectedId(first.projectId);
-        if (first.commandId) {
-          setSelectedCommandByProject((prev) => ({
-            ...prev,
-            [first.projectId]: first.commandId!,
-          }));
-        }
+  const cleanupClientStateForProject = useCallback((projectId: string) => {
+    const prefix = `${projectId}::`;
+    for (const key of Array.from(terminalSizesRef.current.keys())) {
+      if (key === projectId || key.startsWith(prefix)) {
+        terminalSizesRef.current.delete(key);
       }
+    }
+    setStatuses((prev) => pruneRecordByProjectId(prev, projectId));
+    setExitCodes((prev) => pruneRecordByProjectId(prev, projectId));
+    setDetectedUrls((prev) => pruneRecordByProjectId(prev, projectId));
+    setSessionSnapshots((prev) => pruneRecordByProjectId(prev, projectId));
+    setSelectedCommandByProject((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  }, []);
 
-      await Promise.allSettled(
-        stoppedTargets.map(async (target) => {
-          manualStopKeysRef.current.delete(target.sessionKey);
-          setStatuses((prev) => ({
-            ...prev,
-            [target.sessionKey]: "starting",
-          }));
-          setExitCodes((prev) => ({ ...prev, [target.sessionKey]: null }));
-          const size = getTerminalSize(target.sessionKey);
-          try {
-            await invoke("start_project", {
-              id: target.projectId,
-              commandId: target.commandId,
-              defaultShell: defaultShellRef.current ?? null,
-              cols: size.cols,
-              rows: size.rows,
-            });
-          } catch (err) {
-            setStatuses((prev) => ({
-              ...prev,
-              [target.sessionKey]: "stopped",
-            }));
-            pushToast(
-              mRef.current.toasts.startTargetFailed(
-                target.label,
-                getErrorMessage(err)
-              )
-            );
-          }
-        })
-      );
+  const readHistory = ptyLifecycle.fetchHistory;
+  const fetchHistory = useCallback(async (id: string, since: number) => {
+    // 等待订阅确认后再取快照，避免快速切换时出现空窗。
+    try {
+      await subscriptions.current.get(id);
+    } catch {
+      if (outputListenersRef.current.has(id)) await setPtySubscription(id, true);
+    }
+    return readHistory(id, since);
+  }, [readHistory, setPtySubscription]);
 
-      return stoppedTargets.length;
-    },
-    [getTerminalSize, pushToast]
-  );
+  const configActions = useConfigActions({
+    mRef,
+    configPath,
+    defaultShellRef,
+    applyConfigPayload,
+    cleanupClientStateForProject,
+    setSelectedId,
+    setSelectedCommandByProject,
+    pushToast,
+  });
 
-  const startBinding = useCallback(
-    async (binding: LaunchBinding) => {
-      const resolved = resolveBindingTargets(binding, projectsRef.current);
-      if (resolved.length === 0) {
-        pushToast(mRef.current.toasts.bindingEmpty(binding.name));
-        return;
-      }
-
-      const targetItems: LaunchTargetItem[] = resolved.map((item) => ({
-        projectId: item.project.id,
-        commandId: item.commandId,
-        sessionKey: item.sessionKey,
-        label: item.label,
-      }));
-
-      if (!binding.sequential) {
-        const started = await launchTargetsBatch(targetItems);
-        if (started === 0) {
-          pushToast(mRef.current.toasts.bindingAllRunning(binding.name), "info");
-        } else {
-          pushToast(
-            mRef.current.toasts.bindingStarted(binding.name, started),
-            "success"
-          );
-        }
-        return;
-      }
-
-      const stoppedItems = targetItems.filter((t) =>
-        isStartableStatus(statusesRef.current[t.sessionKey] ?? "stopped")
-      );
-      if (stoppedItems.length === 0) {
-        pushToast(mRef.current.toasts.bindingAllRunning(binding.name), "info");
-        return;
-      }
-
-      const first = stoppedItems[0];
-      setSelectedId(first.projectId);
-      if (first.commandId) {
-        setSelectedCommandByProject((prev) => ({
-          ...prev,
-          [first.projectId]: first.commandId!,
-        }));
-      }
-
-      const delayMs = Math.max(0, binding.delayMs ?? 1000);
-      let startedCount = 0;
-
-      for (let i = 0; i < stoppedItems.length; i += 1) {
-        const target = stoppedItems[i];
-        manualStopKeysRef.current.delete(target.sessionKey);
-        setStatuses((prev) => ({ ...prev, [target.sessionKey]: "starting" }));
-        setExitCodes((prev) => ({ ...prev, [target.sessionKey]: null }));
-        const size = getTerminalSize(target.sessionKey);
-        try {
-          await invoke("start_project", {
-            id: target.projectId,
-            commandId: target.commandId,
-            defaultShell: defaultShellRef.current ?? null,
-            cols: size.cols,
-            rows: size.rows,
-          });
-          startedCount += 1;
-        } catch (err) {
-          setStatuses((prev) => ({ ...prev, [target.sessionKey]: "stopped" }));
-          pushToast(
-            mRef.current.toasts.startTargetFailed(
-              target.label,
-              getErrorMessage(err)
-            )
-          );
-        }
-
-        if (i < stoppedItems.length - 1 && delayMs > 0) {
-          await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        }
-      }
-
-      if (startedCount > 0) {
-        pushToast(
-          mRef.current.toasts.bindingStartedSequential(
-            binding.name,
-            startedCount
-          ),
-          "success"
-        );
-      }
-    },
-    [getTerminalSize, launchTargetsBatch, pushToast]
-  );
+  const { launchTargetsBatch, startBinding } = ptyLifecycle;
 
   useEffect(() => {
     let active = true;
 
     async function bootstrap() {
       try {
-        const [cfg, initialStatuses, initialUrls] = await Promise.all([
-          invoke<ConfigPayload>("get_config"),
-          invoke<Record<string, ProjectStatus>>("get_all_statuses"),
-          invoke<Record<string, string>>("get_detected_urls"),
-        ]);
+        const [cfg, initialStatuses, initialUrls, initialSnapshots] =
+          await Promise.all([
+            invoke<ConfigPayload>("get_config"),
+            invoke<Record<string, ProjectStatus>>("get_all_statuses"),
+            invoke<Record<string, string>>("get_detected_urls"),
+            invoke<Record<string, SessionConfigSnapshot>>(
+              "get_session_snapshots"
+            ),
+          ]);
         if (!active) return;
-        projectsRef.current = cfg.projects;
-        statusesRef.current = initialStatuses;
-        applyConfigPayload(cfg);
-        setStatuses(initialStatuses);
-        setDetectedUrls(initialUrls);
 
-        if (!autoStartedRef.current) {
+        applyConfigPayload(cfg);
+        setStatuses(prev => ({ ...initialStatuses, ...prev }));
+        setDetectedUrls(initialUrls);
+        setSessionSnapshots(initialSnapshots);
+        for (const [key, snapshot] of Object.entries(initialSnapshots)) {
+          if (snapshot.mode === "service" && statusesRef.current[key] === "running") armed.current.add(key);
+        }
+
+        if (!autoStartedRef.current && !cfg.error && cfg.revision === revision.current) {
           autoStartedRef.current = true;
           const autoTargets: LaunchTargetItem[] = [];
           const seenKeys = new Set<string>();
@@ -446,13 +312,19 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
             }
           }
 
-          if (autoTargets.length > 0) {
-            void launchTargetsBatch(autoTargets, false);
-          }
+          // 同一启动项也出现在自启动依赖图时，必须服从图中的就绪门槛。
+          const gated = new Set(cfg.bindings.filter(b => b.autoStart && b.dependencies)
+            .flatMap(b => resolveBindingTargets(b, cfg.projects).map(t => t.sessionKey)));
+          if (autoTargets.length) void launchTargetsBatch(autoTargets.filter(t => !gated.has(t.sessionKey)), false);
 
           for (const b of cfg.bindings ?? []) {
             if (b.autoStart) {
-              void startBinding(b);
+              if (b.dependencies) void startBinding(b);
+              else {
+                const targets = b.targets.filter(target => !gated.has(
+                  resolveBindingTargets({ ...b, targets: [target] }, cfg.projects)[0]?.sessionKey));
+                if (targets.length) void startBinding({ ...b, targets });
+              }
             }
           }
         }
@@ -463,24 +335,70 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
       }
     }
 
-    bootstrap();
-
     const unlistenPromises = [
-      listen<ConfigPayload>("config-updated", (event) => {
-        applyConfigPayload(event.payload);
+      listen<ConfigPayload>(space === "default" ? "config-updated" : "config-updated-" + space, (event) => {
+        if (active) applyConfigPayload(event.payload);
+      }),
+      listen("app-shutdown", () => {
+        if (!active) return;
+        readOnly.current = true;
+        armed.current.clear();
+        ptyLifecycle.cancel();
       }),
       listen<PtyStatusEvent>("pty-status", (event) => {
-        const { id, status, exitCode } = event.payload;
+        const id = local(event.payload.id);
+        if (!active || id === null) return;
+        const { status, exitCode, configSnapshot } = event.payload;
         setStatuses((prev) => ({ ...prev, [id]: status }));
-        if (status === "running" || status === "starting") {
+        if (status === "running") {
           manualStopKeysRef.current.delete(id);
           setExitCodes((prev) => ({ ...prev, [id]: null }));
-        } else if (status === "launched") {
+          if (configSnapshot?.mode === "service" && !readOnly.current) armed.current.add(id);
+          else armed.current.delete(id);
+          if (configSnapshot) {
+            setSessionSnapshots((prev) => ({ ...prev, [id]: configSnapshot }));
+          }
+        } else if (status === "starting") {
+          armed.current.delete(id);
+          manualStopKeysRef.current.delete(id);
+          setExitCodes((prev) => ({ ...prev, [id]: null }));
+        } else if (status === "launched" || status === "stopping") {
+          armed.current.delete(id);
+          retries.cancel(key => key === id);
+          if (status === "stopping") return;
           manualStopKeysRef.current.delete(id);
           setExitCodes((prev) => ({ ...prev, [id]: exitCode ?? 0 }));
+          setSessionSnapshots((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
         } else if (status === "stopped") {
           setExitCodes((prev) => ({ ...prev, [id]: exitCode ?? null }));
+          setSessionSnapshots((prev) => {
+            if (!(id in prev)) return prev;
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
           const wasManual = manualStopKeysRef.current.delete(id);
+          const eligible = armed.current.delete(id);
+          if (eligible && !wasManual && !readOnly.current && exitCode != null && exitCode !== 0) {
+            const [projectId, commandId] = id.split("::");
+            const project = projectsRef.current.find(p => p.id === projectId);
+            const command = project?.commands?.find(c => c.id === commandId);
+            const policy = command?.retry ?? project?.retry;
+            if (project && policy?.limit && (!commandId || command) && (command?.mode ?? project.mode) !== "launcher") {
+              const target = { projectId, commandId: commandId ?? null, sessionKey: id, label: findSessionLabel(id, projectsRef.current) };
+              retries.fail(id, policy, "exit " + exitCode, async () => {
+                if (readOnly.current || statusesRef.current[id] !== "stopped") return;
+                await ptyLifecycle.retryTarget(target, revision.current);
+              });
+            }
+          } else if (eligible || wasManual) {
+            retries.cancel(key => key === id);
+          }
           if (
             !wasManual &&
             notifyOnCrashRef.current &&
@@ -499,14 +417,18 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
         }
       }),
       listen<PtyOutputEvent>("pty-output", (event) => {
-        const { id, data, seq } = event.payload;
+        const id = local(event.payload.id);
+        if (!active || id === null) return;
+        const { data, seq } = event.payload;
         const listeners = outputListenersRef.current.get(id);
         if (!listeners || listeners.size === 0) return;
         const bytes = base64ToBytes(data);
-        listeners.forEach((cb) => cb({ bytes, seq }));
+        listeners.forEach((cb) => cb({ bytes, seq, at: event.payload.at }));
       }),
       listen<PtyUrlEvent>("pty-url-detected", (event) => {
-        const { id, url } = event.payload;
+        const id = local(event.payload.id);
+        if (!active || id === null) return;
+        const { url } = event.payload;
         setDetectedUrls((prev) => {
           if (!url) {
             if (!(id in prev)) return prev;
@@ -520,6 +442,8 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
       }),
     ];
 
+    // 首次自启动前先注册状态监听，避免短命服务的退出事件早于订阅。
+    void Promise.allSettled(unlistenPromises).then(() => { if (active) void bootstrap(); });
     return () => {
       active = false;
       unlistenPromises.forEach((p) => {
@@ -541,554 +465,19 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
     []
   );
 
-  const startProject = useCallback(
-    async (id: string, commandId?: string | null) => {
-      const sessionKey = makeSessionKey(id, commandId);
-      setSelectedId(id);
-      if (commandId) {
-        setSelectedCommandByProject((prev) => ({
-          ...prev,
-          [id]: commandId,
-        }));
-      }
-      manualStopKeysRef.current.delete(sessionKey);
-      setStatuses((prev) => ({ ...prev, [sessionKey]: "starting" }));
-      setExitCodes((prev) => ({ ...prev, [sessionKey]: null }));
-      const size = getTerminalSize(sessionKey);
-      try {
-        await invoke("start_project", {
-          id,
-          commandId: commandId ?? null,
-          defaultShell: defaultShellRef.current ?? null,
-          cols: size.cols,
-          rows: size.rows,
-        });
-      } catch (err) {
-        setStatuses((prev) => ({ ...prev, [sessionKey]: "stopped" }));
-        pushToast(mRef.current.toasts.startFailed(getErrorMessage(err)));
-      }
-    },
-    [getTerminalSize, pushToast]
-  );
-
-  const stopProject = useCallback(
-    async (id: string, commandId?: string | null) => {
-      const sessionKey = makeSessionKey(id, commandId);
-      manualStopKeysRef.current.add(sessionKey);
-      setStatuses((prev) => ({ ...prev, [sessionKey]: "stopping" }));
-      try {
-        await invoke("stop_project", { id, commandId: commandId ?? null });
-      } catch (err) {
-        manualStopKeysRef.current.delete(sessionKey);
-        pushToast(mRef.current.toasts.stopFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const restartProject = useCallback(
-    async (id: string, commandId?: string | null) => {
-      const sessionKey = makeSessionKey(id, commandId);
-      setSelectedId(id);
-      if (commandId) {
-        setSelectedCommandByProject((prev) => ({
-          ...prev,
-          [id]: commandId,
-        }));
-      }
-      manualStopKeysRef.current.add(sessionKey);
-      setStatuses((prev) => ({ ...prev, [sessionKey]: "stopping" }));
-      setExitCodes((prev) => ({ ...prev, [sessionKey]: null }));
-      const size = getTerminalSize(sessionKey);
-      try {
-        await invoke("restart_project", {
-          id,
-          commandId: commandId ?? null,
-          defaultShell: defaultShellRef.current ?? null,
-          cols: size.cols,
-          rows: size.rows,
-        });
-      } catch (err) {
-        setStatuses((prev) => ({ ...prev, [sessionKey]: "stopped" }));
-        pushToast(mRef.current.toasts.restartFailed(getErrorMessage(err)));
-      }
-    },
-    [getTerminalSize, pushToast]
-  );
-
-  const stopSessionKeysBatch = useCallback(
-    async (sessionKeys: string[]) => {
-      const activeKeys = sessionKeys.filter((key) =>
-        isActiveStatus(statusesRef.current[key] ?? "stopped")
-      );
-      if (activeKeys.length === 0) return;
-
-      for (const key of activeKeys) {
-        manualStopKeysRef.current.add(key);
-      }
-
-      setStatuses((prev) => {
-        const next = { ...prev };
-        for (const key of activeKeys) {
-          next[key] = "stopping";
-        }
-        return next;
-      });
-
-      try {
-        await invoke("stop_sessions", { sessionKeys: activeKeys });
-      } catch (err) {
-        pushToast(mRef.current.toasts.batchStopFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const stopAllProjects = useCallback(async () => {
-    const activeKeys = Object.entries(statusesRef.current)
-      .filter(([, s]) => isActiveStatus(s))
-      .map(([k]) => k);
-    if (activeKeys.length === 0) return;
-
-    for (const key of activeKeys) {
-      manualStopKeysRef.current.add(key);
-    }
-    setStatuses((prev) => {
-      const next = { ...prev };
-      for (const key of activeKeys) {
-        next[key] = "stopping";
-      }
-      return next;
-    });
-    try {
-      await invoke("stop_all_projects");
-      pushToast(
-        mRef.current.toasts.stoppedAllProcesses(activeKeys.length),
-        "info"
-      );
-    } catch (err) {
-      pushToast(mRef.current.toasts.stopAllFailed(getErrorMessage(err)));
-    }
-  }, [pushToast]);
-
-  const startAllCommands = useCallback(
-    async (project: ProjectConfig) => {
-      setSelectedId(project.id);
-      const commands = project.commands ?? [];
-      const targets =
-        commands.length > 0
-          ? commands.map((cmd) => ({
-              projectId: project.id,
-              commandId: cmd.id,
-              sessionKey: makeSessionKey(project.id, cmd.id),
-              label: cmd.name,
-            }))
-          : [
-              {
-                projectId: project.id,
-                commandId: null,
-                sessionKey: project.id,
-                label: project.name,
-              },
-            ];
-
-      await launchTargetsBatch(targets);
-    },
-    [launchTargetsBatch]
-  );
-
-  const stopAllCommands = useCallback(
-    async (projectId: string) => {
-      const prefix = `${projectId}::`;
-      setStatuses((prev) => {
-        const next = { ...prev };
-        for (const [key, s] of Object.entries(prev)) {
-          if (
-            (key === projectId || key.startsWith(prefix)) &&
-            isActiveStatus(s)
-          ) {
-            manualStopKeysRef.current.add(key);
-            next[key] = "stopping";
-          }
-        }
-        return next;
-      });
-      try {
-        await invoke("stop_all_project_commands", { id: projectId });
-      } catch (err) {
-        pushToast(mRef.current.toasts.stopAllFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const stopBinding = useCallback(
-    async (binding: LaunchBinding) => {
-      const resolved = resolveBindingTargets(binding, projectsRef.current);
-      await stopSessionKeysBatch(resolved.map((r) => r.sessionKey));
-    },
-    [stopSessionKeysBatch]
-  );
-
-  const startGroupProjects = useCallback(
-    async (groupName: string) => {
-      const groupProjects = projectsRef.current.filter(
-        (p) => p.group?.trim() === groupName
-      );
-      const targets: LaunchTargetItem[] = groupProjects.flatMap((p) =>
-        p.commands && p.commands.length > 0
-          ? p.commands.map((cmd): LaunchTargetItem => ({
-              projectId: p.id,
-              commandId: cmd.id,
-              sessionKey: makeSessionKey(p.id, cmd.id),
-              label: `${p.name} · ${cmd.name}`,
-            }))
-          : [
-              {
-                projectId: p.id,
-                commandId: null,
-                sessionKey: p.id,
-                label: p.name,
-              },
-            ]
-      );
-      const started = await launchTargetsBatch(targets);
-      if (started > 0) {
-        pushToast(
-          mRef.current.toasts.groupStarted(groupName, started),
-          "success"
-        );
-      }
-    },
-    [launchTargetsBatch, pushToast]
-  );
-
-  const stopGroupProjects = useCallback(
-    async (groupName: string) => {
-      const groupProjects = projectsRef.current.filter(
-        (p) => p.group?.trim() === groupName
-      );
-      const keys = groupProjects.flatMap((p) =>
-        p.commands && p.commands.length > 0
-          ? p.commands.map((cmd) => makeSessionKey(p.id, cmd.id))
-          : [p.id]
-      );
-      await stopSessionKeysBatch(keys);
-    },
-    [stopSessionKeysBatch]
-  );
-
-  const cleanupClientStateForProject = useCallback((projectId: string) => {
-    const prefix = `${projectId}::`;
-    for (const key of Array.from(terminalSizesRef.current.keys())) {
-      if (key === projectId || key.startsWith(prefix)) {
-        terminalSizesRef.current.delete(key);
-      }
-    }
-    setStatuses((prev) => pruneRecordByProjectId(prev, projectId));
-    setExitCodes((prev) => pruneRecordByProjectId(prev, projectId));
-    setDetectedUrls((prev) => pruneRecordByProjectId(prev, projectId));
-    setSelectedCommandByProject((prev) => {
-      if (!(projectId in prev)) return prev;
-      const next = { ...prev };
-      delete next[projectId];
-      return next;
-    });
-  }, []);
-
-  const saveProject = useCallback(
-    async (project: ProjectConfig, previousId?: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("save_project", {
-          project,
-          previousId: previousId ?? null,
-        });
-        if (previousId && previousId !== project.id) {
-          cleanupClientStateForProject(previousId);
-        }
-        applyConfigPayload(payload);
-        setSelectedId(project.id);
-        if (project.commands && project.commands.length > 0) {
-          setSelectedCommandByProject((prev) => {
-            const current = prev[project.id];
-            if (current && project.commands!.some((c) => c.id === current)) {
-              return prev;
-            }
-            return { ...prev, [project.id]: project.commands![0].id };
-          });
-        }
-        pushToast(mRef.current.toasts.projectSaved(project.name), "success");
-      } catch (err) {
-        pushToast(mRef.current.toasts.saveFailed(getErrorMessage(err)));
-        throw err;
-      }
-    },
-    [applyConfigPayload, cleanupClientStateForProject, pushToast]
-  );
-
-  const deleteProject = useCallback(
-    async (id: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("delete_project", { id });
-        cleanupClientStateForProject(id);
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.projectDeleted, "info");
-      } catch (err) {
-        pushToast(mRef.current.toasts.deleteFailed(getErrorMessage(err)));
-      }
-    },
-    [applyConfigPayload, cleanupClientStateForProject, pushToast]
-  );
-
-  const createGroup = useCallback(
-    async (name: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("create_group", { name });
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.groupCreated(name.trim()), "success");
-      } catch (err) {
-        pushToast(mRef.current.toasts.createGroupFailed(getErrorMessage(err)));
-        throw err;
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const renameGroup = useCallback(
-    async (oldName: string, newName: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("rename_group", {
-          oldName,
-          newName,
-        });
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.groupRenamed(newName.trim()), "success");
-      } catch (err) {
-        pushToast(mRef.current.toasts.renameGroupFailed(getErrorMessage(err)));
-        throw err;
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const deleteGroup = useCallback(
-    async (name: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("delete_group", { name });
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.groupDeleted(name), "info");
-      } catch (err) {
-        pushToast(mRef.current.toasts.deleteGroupFailed(getErrorMessage(err)));
-        throw err;
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const saveBinding = useCallback(
-    async (binding: LaunchBinding) => {
-      try {
-        const payload = await invoke<ConfigPayload>("save_binding", { binding });
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.bindingSaved(binding.name), "success");
-      } catch (err) {
-        pushToast(mRef.current.toasts.saveBindingFailed(getErrorMessage(err)));
-        throw err;
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const deleteBinding = useCallback(
-    async (id: string) => {
-      try {
-        const payload = await invoke<ConfigPayload>("delete_binding", { id });
-        applyConfigPayload(payload);
-        pushToast(mRef.current.toasts.bindingDeleted, "info");
-      } catch (err) {
-        pushToast(
-          mRef.current.toasts.deleteBindingFailed(getErrorMessage(err))
-        );
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const reorderProjects = useCallback(
-    async (orderedIds: string[]) => {
-      try {
-        const payload = await invoke<ConfigPayload>("reorder_projects", {
-          orderedIds,
-        });
-        applyConfigPayload(payload);
-      } catch (err) {
-        pushToast(mRef.current.toasts.reorderFailed(getErrorMessage(err)));
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const reorderGroups = useCallback(
-    async (orderedNames: string[]) => {
-      try {
-        const payload = await invoke<ConfigPayload>("reorder_groups", {
-          orderedNames,
-        });
-        applyConfigPayload(payload);
-      } catch (err) {
-        pushToast(mRef.current.toasts.reorderGroupFailed(getErrorMessage(err)));
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const reorderBindings = useCallback(
-    async (orderedIds: string[]) => {
-      try {
-        const payload = await invoke<ConfigPayload>("reorder_bindings", {
-          orderedIds,
-        });
-        applyConfigPayload(payload);
-      } catch (err) {
-        pushToast(
-          mRef.current.toasts.reorderBindingFailed(getErrorMessage(err))
-        );
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const exportConfigFile = useCallback(async () => {
-    try {
-      const savedPath = await invoke<string | null>("export_config_file");
-      if (savedPath) {
-        pushToast(mRef.current.toasts.configExported(savedPath), "success");
-      }
-    } catch (err) {
-      pushToast(mRef.current.toasts.exportConfigFailed(getErrorMessage(err)));
-    }
-  }, [pushToast]);
-
-  const importConfigFile = useCallback(
-    async (replace: boolean) => {
-      try {
-        const payload = await invoke<ConfigPayload | null>(
-          "import_config_file",
-          { replace }
-        );
-        if (payload) {
-          applyConfigPayload(payload);
-          pushToast(
-            replace
-              ? mRef.current.toasts.configImportedReplace
-              : mRef.current.toasts.configImportedMerge,
-            "success"
-          );
-        }
-      } catch (err) {
-        pushToast(mRef.current.toasts.importConfigFailed(getErrorMessage(err)));
-      }
-    },
-    [applyConfigPayload, pushToast]
-  );
-
-  const exportLogFile = useCallback(
-    async (defaultName: string, content: string) => {
-      try {
-        const savedPath = await invoke<string | null>("export_log_file", {
-          defaultName,
-          content,
-        });
-        if (savedPath) {
-          pushToast(mRef.current.toasts.logExported(savedPath), "success");
-        }
-      } catch (err) {
-        pushToast(mRef.current.toasts.exportLogFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const openDirectory = useCallback(
-    async (path: string) => {
-      try {
-        await invoke("open_directory", { path });
-      } catch (err) {
-        pushToast(mRef.current.toasts.openDirFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const openInEditor = useCallback(
-    async (path: string, editor?: string) => {
-      try {
-        await invoke("open_in_editor", { path, editor: editor ?? null });
-      } catch (err) {
-        pushToast(mRef.current.toasts.openEditorFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const openInExternalTerminal = useCallback(
-    async (path: string, shell?: string) => {
-      try {
-        await invoke("open_in_external_terminal", {
-          path,
-          shell: shell ?? defaultShellRef.current ?? null,
-        });
-      } catch (err) {
-        pushToast(mRef.current.toasts.openExtTermFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const openUrl = useCallback(
-    async (url: string) => {
-      try {
-        await invoke("open_url", { url });
-      } catch (err) {
-        pushToast(mRef.current.toasts.openUrlFailed(getErrorMessage(err)));
-      }
-    },
-    [pushToast]
-  );
-
-  const openConfigFolder = useCallback(async () => {
-    if (!configPath) return;
-    const normalized = configPath.replace(/\\/g, "/");
-    const idx = normalized.lastIndexOf("/");
-    const dir = idx > 0 ? configPath.slice(0, idx) : configPath;
-    await openDirectory(dir);
-  }, [configPath, openDirectory]);
-
-  const fetchHistory = useCallback(async (id: string): Promise<OutputChunk> => {
-    const res = await invoke<PtyHistoryPayload>("get_pty_history", { id });
-    return {
-      bytes: base64ToBytes(res.data),
-      seq: res.seq,
-    };
-  }, []);
-
-  const clearHistory = useCallback(async (id: string) => {
-    try {
-      await invoke("clear_pty_history", { id });
-    } catch {
-      // Non-critical if session has no history
-    }
-  }, []);
-
   return {
     projects,
     groups,
     bindings,
     configPath,
     configError,
+    configRevision: revision.current,
+    retryStates,
+    applyConfigPayload,
     statuses,
     exitCodes,
     detectedUrls,
+    sessionSnapshots,
     selectedId,
     selectedCommandByProject,
     setSelectedId,
@@ -1099,35 +488,38 @@ export function useDevPanel(options: UseDevPanelOptions = {}) {
     setPtySubscription,
     subscribeOutput,
     reportTerminalSize,
-    startProject,
-    stopProject,
-    restartProject,
-    stopAllProjects,
-    startAllCommands,
-    stopAllCommands,
-    startBinding,
-    stopBinding,
-    startGroupProjects,
-    stopGroupProjects,
-    saveProject,
-    deleteProject,
-    createGroup,
-    renameGroup,
-    deleteGroup,
-    saveBinding,
-    deleteBinding,
-    reorderProjects,
-    reorderGroups,
-    reorderBindings,
-    exportConfigFile,
-    importConfigFile,
-    exportLogFile,
-    openDirectory,
-    openInEditor,
-    openInExternalTerminal,
-    openUrl,
-    openConfigFolder,
+    startProject: ptyLifecycle.startProject,
+    stopProject: ptyLifecycle.stopProject,
+    restartProject: ptyLifecycle.restartProject,
+    stopAllProjects: ptyLifecycle.stopAllProjects,
+    startAllCommands: ptyLifecycle.startAllCommands,
+    stopAllCommands: ptyLifecycle.stopAllCommands,
+    startBinding: ptyLifecycle.startBinding,
+    stopBinding: ptyLifecycle.stopBinding,
+    startGroupProjects: ptyLifecycle.startGroupProjects,
+    stopGroupProjects: ptyLifecycle.stopGroupProjects,
+    saveProject: configActions.saveProject,
+    deleteProject: configActions.deleteProject,
+    createGroup: configActions.createGroup,
+    renameGroup: configActions.renameGroup,
+    deleteGroup: configActions.deleteGroup,
+    saveBinding: configActions.saveBinding,
+    deleteBinding: configActions.deleteBinding,
+    reorderProjects: configActions.reorderProjects,
+    reorderGroups: configActions.reorderGroups,
+    reorderBindings: configActions.reorderBindings,
+    exportConfigFile: configActions.exportConfigFile,
+    previewImportConfig: configActions.previewImportConfig,
+    applyImportConfig: configActions.applyImportConfig,
+    importConfigFile: configActions.importConfigFile,
+    exportLogFile: configActions.exportLogFile,
+    openDirectory: configActions.openDirectory,
+    openInEditor: configActions.openInEditor,
+    openInExternalTerminal: configActions.openInExternalTerminal,
+    openUrl: configActions.openUrl,
+    openConfigFolder: configActions.openConfigFolder,
+    openLogsFolder: configActions.openLogsFolder,
     fetchHistory,
-    clearHistory,
+    clearHistory: ptyLifecycle.clearHistory,
   };
 }
