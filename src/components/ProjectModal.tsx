@@ -119,10 +119,36 @@ function EnvEditorBlock({
   const [pasteText, setPasteText] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [copyResult, setCopyResult] = useState<{ uid: string; ok: boolean } | null>(null);
   const id = useId();
   const canExport = rows.some((row) => row.key.trim());
 
+  useEffect(() => {
+    if (!copyResult) return;
+    const timer = window.setTimeout(() => setCopyResult(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copyResult]);
+
+  const selectValue = (uid: string) => {
+    const field = document.getElementById(id + uid);
+    if (field instanceof HTMLTextAreaElement) {
+      field.focus();
+      field.select();
+    }
+  };
+
+  const copyValue = async ({ uid, value }: EnvRow) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyResult({ uid, ok: true });
+    } catch {
+      selectValue(uid);
+      setCopyResult({ uid, ok: false });
+    }
+  };
+
   const update = (next: EnvRow[]) => {
+    setCopyResult(null);
     setNotice("");
     onChange(next);
   };
@@ -254,11 +280,20 @@ function EnvEditorBlock({
             />
             <button
               type="button"
-              onClick={() => {
-                const field = document.getElementById(id + row.uid) as HTMLTextAreaElement;
-                field.focus();
-                field.select();
-              }}
+              onClick={() => void copyValue(row)}
+              disabled={!row.value}
+              className={`${ENV_ACTION} shrink-0 py-1.5`}
+            >
+              <Copy className="size-3.5" aria-hidden="true" />
+              <span aria-live="polite">
+                {copyResult?.uid === row.uid
+                  ? (copyResult.ok ? t.envValueCopied : t.envCopyManually)
+                  : t.copyEnvValue}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectValue(row.uid)}
               title={t.selectEnvValue}
               aria-label={t.selectEnvValue}
               className={`cursor-pointer rounded p-1.5 text-[var(--dp-fg-secondary)] hover:bg-[var(--dp-surface-hover)] ${FOCUS_RING}`}
@@ -278,13 +313,13 @@ function EnvEditorBlock({
           <textarea
             id={id + row.uid}
             value={row.value}
-            rows={2}
+            rows={1}
             autoComplete="off"
             spellCheck={false}
             onChange={(e) => update(rows.map((r) => r.uid === row.uid ? { ...r, value: e.target.value } : r))}
             placeholder="VALUE"
             aria-label={t.envValAria}
-            className={`${ENV_INPUT_CLASS} min-h-14 max-h-60 resize-y field-sizing-content [overflow-wrap:anywhere]`}
+            className={`${ENV_INPUT_CLASS} min-h-10 max-h-80 resize-y field-sizing-content [overflow-wrap:anywhere]`}
           />
         </div>
       ))}
